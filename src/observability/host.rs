@@ -32,11 +32,11 @@ pub struct HostMetrics {
     /// the figure kubelet reports. `None` when memory.stat cannot be read or
     /// the node has no cgroup memory limit; never zero for "unknown".
     pub memory_working_set_bytes: Option<u64>,
-    /// Memory the runtime cgroup cannot give back: anon + file_mapped +
-    /// shmem + dirty/writeback file pages + unreclaimable kernel memory. See
-    /// `parse_memory_stat_unreclaimable` for the measured definition. `None`
-    /// when memory.stat cannot be read or there is no cgroup memory limit;
-    /// never zero for "unknown".
+    /// Memory the runtime cgroup cannot give back: memory.current minus the
+    /// active and inactive page cache, the figure MemAvailable reports for the
+    /// cgroup. `None` when memory.current or either file figure cannot be
+    /// read, or when there is no cgroup memory limit; never zero for
+    /// "unknown". See `parse_memory_stat_active_file`.
     pub memory_unreclaimable_bytes: Option<u64>,
     pub memory_total_bytes: u64,
     pub disks: Vec<DiskMetric>,
@@ -65,8 +65,8 @@ struct CpuSample {
 struct CgroupMemoryLimit {
     limit_bytes: u64,
     used_bytes: Option<u64>,
+    active_file_bytes: Option<u64>,
     inactive_file_bytes: Option<u64>,
-    unreclaimable_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,9 +154,11 @@ impl HostMetricsCollector {
     /// applies, otherwise against the host totals. The raw used figure is
     /// memory.current; the working set subtracts inactive_file from it and is
     /// only published when both memory.current and memory.stat are readable.
-    /// The unreclaimable figure comes from memory.stat and is clamped by
-    /// memory.current when readable, then by the cgroup limit: the components
-    /// overlap in kernel accounting, so the sum may only overestimate.
+    /// The unreclaimable figure subtracts BOTH file caches from memory.current
+    /// and is only published when all three are readable; it is clamped by the
+    /// cgroup limit. MemTotal - MemAvailable is not used here: it would mix
+    /// the host numerator (measured on xjrbh as 4.4 GB of 131.9 GB) with the
+    /// cgroup limit published as memory_total_bytes (115324 MiB).
     fn read_memory(&self, host_total_bytes: u64, host_used_bytes: u64) -> MemoryReading {
         self.read_cgroup_memory_limit()
             .filter(|limit| limit.limit_bytes <= host_total_bytes)
@@ -171,12 +173,16 @@ impl HostMetricsCollector {
                         current.saturating_sub(inactive_file).min(limit.limit_bytes)
                     },
                 ),
-                unreclaimable_bytes: limit.unreclaimable_bytes.map(|unreclaimable| {
-                    let clamped = limit
-                        .used_bytes
-                        .map_or(unreclaimable, |current| unreclaimable.min(current));
-                    clamped.min(limit.limit_bytes)
-                }),
+                unreclaimable_bytes: limit
+                    .used_bytes
+                    .zip(limit.active_file_bytes)
+                    .zip(limit.inactive_file_bytes)
+                    .map(|((current, active_file), inactive_file)| {
+                        current
+                            .saturating_sub(active_file)
+                            .saturating_sub(inactive_file)
+                            .min(limit.limit_bytes)
+                    }),
             })
             .unwrap_or(MemoryReading {
                 total_bytes: host_total_bytes,
@@ -281,9 +287,9 @@ impl HostMetricsCollector {
                     inactive_file_bytes: memory_stat
                         .as_deref()
                         .and_then(Self::parse_memory_stat_inactive_file),
-                    unreclaimable_bytes: memory_stat
+                    active_file_bytes: memory_stat
                         .as_deref()
-                        .and_then(Self::parse_memory_stat_unreclaimable),
+                        .and_then(Self::parse_memory_stat_active_file),
                 })
             })
     }
@@ -301,50 +307,29 @@ impl HostMetricsCollector {
         value_of("total_inactive_file").or_else(|| value_of("inactive_file"))
     }
 
-    /// Reads the memory the runtime cgroup cannot give back from a cgroup
-    /// memory.stat: anon + file_mapped + shmem + file_dirty + file_writeback
-    /// plus the unreclaimable kernel pages (kernel_stack, pagetables, percpu,
-    /// sock, slab_unreclaimable).
+    /// Reads the active page cache from a cgroup memory.stat: file pages the
+    /// kernel keeps mapped or recently used. Together with inactive_file it is
+    /// what the unreclaimable figure subtracts from memory.current, because
+    /// only the resident and kernel memory is memory the container cannot give
+    /// back. cgroup v1 reports the hierarchical figure as `total_active_file`,
+    /// which wins per component like total_inactive_file for the working set;
+    /// cgroup v2 reports `active_file`.
     ///
-    /// Measured on wzcn4 on 2026-11-22 around 06:50Z (OPSAI-6555): anon 11 GiB
-    /// plus file_mapped 11 GiB plus about 2 GiB of shmem and kernel pages is
-    /// roughly 24 GiB, against a 114 GiB working set built from 100 GiB of
-    /// active, unmapped page cache. The node was refused 75 times in 15 minutes
-    /// on the working set while roughly 24 GiB was actually held. MemAvailable
-    /// is not used because it treats file_mapped as reclaimable, and here the
-    /// mapped pages are restored VM memory the container still owns.
-    ///
-    /// cgroup v1 reports the hierarchical figure as `total_<key>`, which wins
-    /// per component, like total_inactive_file for the working set. `anon`
-    /// (or `total_rss` on v1) is required: without it the figure is unknown
-    /// (`None`), never zero. A missing optional component counts zero.
-    fn parse_memory_stat_unreclaimable(content: &str) -> Option<u64> {
+    /// MemTotal - MemAvailable is deliberately NOT the definition: the
+    /// published total (memory_total_bytes) is the cgroup limit of 115324 MiB,
+    /// so subtracting a host figure would mix scales. Measured on the empty
+    /// node xjrbh on 2026-12-07 (OPSAI-10061): the cgroup held 50% raw, the
+    /// working set reported 4% and the old summed formula 48%, while only
+    /// ~3.5% was unreclaimable — which is what current - active_file -
+    /// inactive_file reports.
+    fn parse_memory_stat_active_file(content: &str) -> Option<u64> {
         let value_of = |wanted: &str| {
             content.lines().find_map(|line| {
                 let (key, value) = line.split_once(' ')?;
                 (key == wanted).then(|| value.trim().parse::<u64>().ok())?
             })
         };
-        let component =
-            |v1: &str, v2: &str| -> u64 { value_of(v1).or_else(|| value_of(v2)).unwrap_or(0) };
-
-        let anon = value_of("total_rss").or_else(|| value_of("anon"))?;
-        Some(
-            [
-                anon,
-                component("total_mapped_file", "file_mapped"),
-                component("total_shmem", "shmem"),
-                component("total_dirty", "file_dirty"),
-                component("total_writeback", "file_writeback"),
-                component("total_kernel_stack", "kernel_stack"),
-                component("total_pagetables", "pagetables"),
-                component("total_percpu", "percpu"),
-                component("total_sock", "sock"),
-                component("total_slab_unreclaimable", "slab_unreclaimable"),
-            ]
-            .into_iter()
-            .fold(0u64, u64::saturating_add),
-        )
+        value_of("total_active_file").or_else(|| value_of("active_file"))
     }
 
     fn parse_cgroup_memory_limit(content: &str) -> Option<u64> {
@@ -723,8 +708,9 @@ mod tests {
     /// memory.stat measured on wzcn4 on 2026-11-22 around 06:50Z (OPSAI-6555):
     /// total 126 GiB, memory.current 117 GiB, anon 11 GiB, file 104 GiB
     /// (active_file 100, inactive_file 3, file_mapped 11). The working set
-    /// reports 114 GiB (90%) because it counts the active, unmapped page cache,
-    /// while roughly 24 GiB is memory the container cannot give back.
+    /// reports 114 GiB (90%) because it counts the active, unmapped page cache;
+    /// subtracting BOTH file caches reports 14 GiB (11%), the memory the
+    /// container actually holds.
     const WZCN4_MEMORY_STAT: &str = "\
 anon 11811160064
 file 111669149696
@@ -742,83 +728,42 @@ slab_reclaimable 1073741824
 slab_unreclaimable 268435456
 ";
 
-    /// anon + file_mapped + shmem + file_dirty + file_writeback +
-    /// kernel_stack + pagetables + percpu + sock + slab_unreclaimable.
-    const WZCN4_UNRECLAIMABLE_BYTES: u64 = 25761415168;
+    /// memory.current - active_file - inactive_file on the wzcn4 shape:
+    /// 117 GiB - 100 GiB - 3 GiB = 14 GiB (~11% of the 126 GiB limit), not the
+    /// ~24 GiB (19%) the old summed anon + file_mapped + kernel formula gave.
+    const WZCN4_UNRECLAIMABLE_BYTES: u64 = 14 * 1024 * 1024 * 1024;
 
     #[test]
-    fn parse_memory_stat_unreclaimable_sums_the_measured_wzcn4_shape() {
-        let unreclaimable =
-            HostMetricsCollector::parse_memory_stat_unreclaimable(WZCN4_MEMORY_STAT)
-                .expect("unreclaimable figure");
-        assert_eq!(unreclaimable, WZCN4_UNRECLAIMABLE_BYTES);
-        // Roughly 24 GiB of memory that cannot be given back, against the
-        // 114 GiB working set the raw subtractive measure reports.
-        assert_eq!(unreclaimable / GIB, 23);
-        assert!(unreclaimable > 23 * GIB);
-        assert!(unreclaimable < 24 * GIB);
-        assert_ne!(unreclaimable, 114 * GIB);
+    fn parse_memory_stat_active_file_reads_v2_key() {
+        assert_eq!(
+            HostMetricsCollector::parse_memory_stat_active_file(
+                "anon 150000\nfile 100000\nactive_file 50000\ninactive_file 50000\n"
+            ),
+            Some(50000)
+        );
     }
 
     #[test]
-    fn parse_memory_stat_unreclaimable_prefers_v1_hierarchical_keys() {
+    fn parse_memory_stat_active_file_prefers_v1_hierarchical_key() {
         // cgroup v1 reports `total_<key>` hierarchical values; like
         // total_inactive_file for the working set, they win per component.
-        let content = "\
-total_rss 111
-anon 999
-total_mapped_file 222
-file_mapped 888
-total_shmem 333
-shmem 777
-total_dirty 5
-file_dirty 500
-total_writeback 6
-file_writeback 600
-total_kernel_stack 10
-kernel_stack 100
-total_pagetables 20
-pagetables 200
-total_percpu 30
-percpu 300
-total_sock 40
-sock 400
-total_slab_unreclaimable 50
-slab_unreclaimable 500
-";
         assert_eq!(
-            HostMetricsCollector::parse_memory_stat_unreclaimable(content),
-            Some(111 + 222 + 333 + 5 + 6 + 10 + 20 + 30 + 40 + 50)
+            HostMetricsCollector::parse_memory_stat_active_file(
+                "file 90000\nactive_file 10000\ntotal_active_file 40000\n"
+            ),
+            Some(40000)
         );
     }
 
     #[test]
-    fn parse_memory_stat_unreclaimable_is_absent_without_anon() {
-        // Without the anon/anon-rss component there is no unreclaimable
-        // figure at all: None, never zero, and the scheduler falls back.
+    fn parse_memory_stat_active_file_is_absent_without_the_key() {
         assert_eq!(
-            HostMetricsCollector::parse_memory_stat_unreclaimable(
-                "file_mapped 500\npagetables 20\n"
-            ),
+            HostMetricsCollector::parse_memory_stat_active_file("anon 150000\nfile 100000\n"),
             None
         );
         assert_eq!(
-            HostMetricsCollector::parse_memory_stat_unreclaimable(""),
+            HostMetricsCollector::parse_memory_stat_active_file("active_file lots\n"),
             None
-        );
-        assert_eq!(
-            HostMetricsCollector::parse_memory_stat_unreclaimable("anon lots\n"),
-            None
-        );
-        // An optional component that is missing counts zero rather than
-        // discarding the figure.
-        assert_eq!(
-            HostMetricsCollector::parse_memory_stat_unreclaimable("anon 100\n"),
-            Some(100)
-        );
-        assert_eq!(
-            HostMetricsCollector::parse_memory_stat_unreclaimable("total_rss 100\n"),
-            Some(100)
         );
     }
 
@@ -832,21 +777,58 @@ slab_unreclaimable 500
         assert_eq!(memory.used_bytes, 117 * GIB);
         assert_eq!(memory.working_set_bytes, Some(114 * GIB));
         assert_eq!(memory.unreclaimable_bytes, Some(WZCN4_UNRECLAIMABLE_BYTES));
+        assert_eq!(memory.unreclaimable_bytes.unwrap() / GIB, 14);
     }
 
     #[test]
-    fn cgroup_memory_unreclaimable_clamps_at_memory_current() {
-        // file_mapped overlaps file_dirty and shmem in kernel accounting, so
-        // the summed estimate can exceed memory.current; the published figure
-        // never exceeds what the cgroup actually holds.
+    fn cgroup_memory_unreclaimable_is_absent_without_either_file_figure() {
+        // Without both file figures the unreclaimable figure is unknown:
+        // None, never zero, and the scheduler falls back to the working set.
+        let only_inactive = cgroup_fixture("1000000\n", "250000\n", Some("inactive_file 50000\n"));
+        assert_eq!(
+            collector_for(&only_inactive)
+                .read_memory(u64::MAX, 0)
+                .unreclaimable_bytes,
+            None
+        );
+
+        let only_active = cgroup_fixture("1000000\n", "250000\n", Some("active_file 50000\n"));
+        assert_eq!(
+            collector_for(&only_active)
+                .read_memory(u64::MAX, 0)
+                .unreclaimable_bytes,
+            None
+        );
+
+        let no_stat = cgroup_fixture("1000000\n", "250000\n", None);
+        assert_eq!(
+            collector_for(&no_stat)
+                .read_memory(u64::MAX, 0)
+                .unreclaimable_bytes,
+            None
+        );
+    }
+
+    #[test]
+    fn cgroup_memory_unreclaimable_saturates_at_zero_and_clamps_at_the_limit() {
+        // Both file caches together exceed memory.current: the subtraction
+        // saturates at zero instead of wrapping.
         let dir = cgroup_fixture(
             "1000000\n",
             "100000\n",
-            Some("anon 90000\nfile_mapped 80000\nshmem 30000\n"),
+            Some("active_file 80000\ninactive_file 80000\n"),
         );
-
         let memory = collector_for(&dir).read_memory(u64::MAX, 0);
+        assert_eq!(memory.used_bytes, 100000);
+        assert_eq!(memory.unreclaimable_bytes, Some(0));
 
+        // memory.current above the cgroup limit is clamped at the limit.
+        let dir = cgroup_fixture(
+            "100000\n",
+            "200000\n",
+            Some("active_file 0\ninactive_file 0\n"),
+        );
+        let memory = collector_for(&dir).read_memory(u64::MAX, 0);
         assert_eq!(memory.used_bytes, 100000);
         assert_eq!(memory.unreclaimable_bytes, Some(100000));
     }
@@ -880,5 +862,50 @@ slab_unreclaimable 500
                 },
             ]
         );
+    }
+
+    /// Node `xjrbh`, an empty node (0 sandboxes), measured on 2026-12-07 around
+    /// 10:55Z (OPSAI-10061): raw used was 50% of the 115324 MiB runtime cgroup
+    /// limit, the working set 4%, and the summed anon + file_mapped + kernel
+    /// figure 48% — while the host `/proc/meminfo` published MemAvailable 127.5
+    /// of 131.9 GB, about 3.5% really held. The summed formula reports 48%
+    /// because it counts the ~51.8 GiB of INACTIVE page cache as unreclaimable;
+    /// subtracting both file caches gives the ~3.5% MemAvailable sees, and the
+    /// 0.5 GiB of ACTIVE cache no longer hides in the figure either.
+    const XJRBH_MEMORY_MAX: u64 = 120_925_978_624; // 115324 MiB, the Guaranteed runtime pod limit
+    const XJRBH_MEMORY_CURRENT: u64 = 60_462_989_312; // raw 50% of the limit
+    const XJRBH_MEMORY_STAT: &str = "\
+anon 1500000000
+file 56422580101
+active_file 604629893
+inactive_file 55625950208
+file_mapped 55000000000
+shmem 46000000
+file_dirty 128000000
+file_writeback 64000000
+kernel_stack 16777216
+pagetables 536870912
+percpu 8388608
+sock 33554432
+slab_reclaimable 1073741824
+slab_unreclaimable 268435456
+";
+    /// memory.current - active_file - inactive_file, ~3.5% of the limit.
+    const XJRBH_UNRECLAIMABLE_BYTES: u64 = 4_232_409_211;
+
+    #[test]
+    fn cgroup_memory_unreclaimable_subtracts_both_file_caches() {
+        let dir = cgroup_fixture("120925978624\n", "60462989312\n", Some(XJRBH_MEMORY_STAT));
+
+        let memory = collector_for(&dir).read_memory(u64::MAX, 0);
+
+        assert_eq!(memory.total_bytes, XJRBH_MEMORY_MAX);
+        assert_eq!(memory.used_bytes, XJRBH_MEMORY_CURRENT);
+        // The working set is current - inactive_file: 4% of the limit.
+        assert_eq!(memory.working_set_bytes, Some(4_837_039_104));
+        // The empty node is ~3.5% unreclaimable, not the ~48% the summed
+        // anon + file_mapped + kernel figure reports (57_602_026_624).
+        assert_eq!(memory.unreclaimable_bytes, Some(XJRBH_UNRECLAIMABLE_BYTES));
+        assert!(memory.unreclaimable_bytes.unwrap() * 10 < XJRBH_MEMORY_MAX);
     }
 }
