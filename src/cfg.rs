@@ -865,6 +865,13 @@ pub struct OrchestratorConfig {
         env = "AENV_DEFERRED_COMPACTION_PENDING_BYTES_BUDGET"
     )]
     pub deferred_compaction_pending_bytes_budget: u64,
+
+    /// Serve the cold-migration endpoints (`/sandboxes/{id}/migration/*`): a
+    /// paused sandbox is published, fenced here and relaunched under the same
+    /// ID on another node. Off by default; the gateway only drives a migration
+    /// when the scheduler moves a resume (`cross_node_resume`).
+    #[config(default = false, env = "AENV_COLD_MIGRATION_ENABLED")]
+    pub cold_migration_enabled: bool,
 }
 
 /// Custom extension service integration.

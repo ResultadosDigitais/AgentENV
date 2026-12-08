@@ -108,6 +108,8 @@ impl SandboxContribution {
         // `Publishing` is a paused sandbox mid-publication: the VM is down, so it
         // must count as paused (resources released, visible to the paused placar)
         // and never as running.
+        // `MigratingOut` counts as neither: the sandbox will run on its target
+        // node, so this node owes it no paused capacity and no running one.
         let is_paused = matches!(state, SandboxState::Paused | SandboxState::Publishing);
         let counts_as_running = matches!(
             state,

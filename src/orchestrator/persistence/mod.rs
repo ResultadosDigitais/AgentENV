@@ -138,6 +138,16 @@ pub trait SandboxPersister: Send + Sync {
     /// Roll back a resuming mark after a failed resume attempt.
     async fn rollback_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
 
+    /// Mark a paused sandbox as migrating out to another node.
+    ///
+    /// The mark is the durable half of the cold-migration fence: a node that
+    /// restarts with the record still marked must never load it as resumable,
+    /// because the target node may already be running the sandbox.
+    async fn mark_migrating_out(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
+
+    /// Roll back a migrating-out mark after the migration was aborted.
+    async fn rollback_migrating_out(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
+
     /// Delete the persistence record for a sandbox.
     async fn delete_record(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
 
@@ -196,6 +206,14 @@ impl SandboxPersister for DisabledSandboxPersister {
     }
 
     async fn rollback_resuming(&self, _sandbox_id: &SandboxId) -> PersistenceResult<()> {
+        Ok(())
+    }
+
+    async fn mark_migrating_out(&self, _sandbox_id: &SandboxId) -> PersistenceResult<()> {
+        Ok(())
+    }
+
+    async fn rollback_migrating_out(&self, _sandbox_id: &SandboxId) -> PersistenceResult<()> {
         Ok(())
     }
 

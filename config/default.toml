@@ -275,6 +275,10 @@ deferred_compaction_max_concurrent = 1
 # flight. PROVISIONAL 103079215104 (96 GiB): two times the shipped 48 GiB ceiling
 # above (one output in flight plus one queued), same OPSAI-5494 measurement.
 deferred_compaction_pending_bytes_budget = 103079215104
+# Serve the cold-migration endpoints (/sandboxes/{id}/migration/*) so a paused
+# sandbox can be published, fenced here and relaunched under the same ID on
+# another node when the scheduler moves its resume (cross_node_resume).
+cold_migration_enabled = false
 
 [snapshot]
 # Node-local cache for snapshot artifacts.

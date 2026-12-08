@@ -279,6 +279,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed to read request body", http.StatusBadRequest)
 			return
 		}
+		// With cold migration on, the owner is read before ScheduleResume may
+		// move the binding, so a moved resume knows which node to carry the
+		// paused sandbox from.
+		var owner *schedulerv1.Node
+		if s.coldMigrationEnabled() {
+			owner = s.resumeOwner(routingCtx, sandboxID)
+		}
 		resumeReq := &schedulerv1.ScheduleResumeRequest{
 			SandboxId: sandboxID,
 			ClusterId: strings.TrimSpace(r.URL.Query().Get("clusterID")),
@@ -301,6 +308,21 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		node = resp.GetNode()
 		reservationID = resp.GetReservationId()
+		if s.coldMigrationEnabled() && resumeMoved(owner, node) {
+			// The resume is proxied to the target only once it runs the
+			// sandbox; the proxied resume then just applies the timeout.
+			if err := s.migrateSandbox(r.Context(), sandboxID, owner, node); err != nil {
+				s.logger.Warn("gateway deferred a resume whose migration failed",
+					zap.String("sandbox_id", sandboxID),
+					zap.String("from_node_id", owner.GetNodeId()),
+					zap.String("to_node_id", node.GetNodeId()),
+					zap.Error(err),
+				)
+				s.settleAdmission(r.Context(), reservationID, reservationOutcomeFailed)
+				writeCapacityDeferred(w, "")
+				return
+			}
+		}
 	} else if hasSandbox {
 		rpcStart := time.Now()
 		resp, err := s.queryOnlyScheduler.LookupNode(routingCtx, &schedulerv1.LookupNodeRequest{SandboxId: sandboxID})
