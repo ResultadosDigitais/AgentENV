@@ -30,14 +30,30 @@ func TestMostLoadedPicksTheFullestAdmittedNode(t *testing.T) {
 	}
 }
 
-func TestMostLoadedUsesCPUWhenItIsTheHigherPressure(t *testing.T) {
+func TestMostLoadedNeverRewardsCPUPressure(t *testing.T) {
+	// A busy node with little allocated memory must not win over a node that
+	// holds more memory and idles: CPU never adds to the packing score.
 	nodes := []RichNode{
 		{Node: Node{ID: "allocated"}, Snapshot: packSnap(10, 40, 100, 0)},
 		{Node: Node{ID: "busy-cpu"}, Snapshot: packSnap(60, 20, 100, 0)},
 	}
 	got, _ := NewMostLoadedStrategy().Select(nodes, nil)
-	if got.ID != "busy-cpu" {
-		t.Fatalf("expected busy-cpu, got %s", got.ID)
+	if got.ID != "allocated" {
+		t.Fatalf("expected allocated, got %s", got.ID)
+	}
+}
+
+func TestMostLoadedStopsPackingANodeWhoseCPUIsSaturated(t *testing.T) {
+	// The staging case of 08/12: the fullest node by memory sat at 92% CPU and
+	// timed a boot out. Above the 60% soft limit it loses 3 points per CPU
+	// point, so a cooler node with less memory wins (70-96 < 50).
+	nodes := []RichNode{
+		{Node: Node{ID: "hot-and-full"}, Snapshot: packSnap(92, 70, 100, 0)},
+		{Node: Node{ID: "cool"}, Snapshot: packSnap(30, 50, 100, 0)},
+	}
+	got, _ := NewMostLoadedStrategy().Select(nodes, nil)
+	if got.ID != "cool" {
+		t.Fatalf("expected cool, got %s", got.ID)
 	}
 }
 

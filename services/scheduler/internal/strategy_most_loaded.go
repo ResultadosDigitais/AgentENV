@@ -5,7 +5,7 @@ import (
 )
 
 // MostLoadedStrategy packs sandboxes: among the nodes that already passed every
-// admission filter, it picks the one with the highest load, so a node fills up
+// admission filter, it picks the one with the most allocated memory, so a node fills up
 // to its admission ceiling before the next one receives work. Spreading
 // (least_loaded) keeps every node lightly used and none of them empty; packing
 // is what lets the fleet run at high real utilization and leaves whole nodes
@@ -58,22 +58,34 @@ func packsBetter(aScore int64, aKnown bool, aID string, bScore int64, bKnown boo
 	return aID < bID
 }
 
-// nodePackingScore is the higher of the node's allocated-memory share and its
-// real CPU pressure, in percent, minus a fixed share per sandbox still starting
-// there. Allocated memory is the figure the admission ceiling bounds, so the
-// fullest node by allocation is the one closest to its ceiling; real CPU breaks
-// the tie for nodes whose allocation is low but whose guests are busy. known is
-// false for a node without a heartbeat.
+// packingCPUSoftLimitPercent is the real CPU usage above which a node stops
+// attracting work. Packing fills nodes by MEMORY; a node whose guests already
+// burn its CPU boots a new microVM slowly (staging 08/12: a node packed to 92%
+// CPU timed a boot out waiting for envd), so every point above this one costs
+// the node packingCPUPenaltyPerPercent points of score.
+const (
+	packingCPUSoftLimitPercent  int64 = 60
+	packingCPUPenaltyPerPercent int64 = 3
+)
+
+// nodePackingScore is the node's allocated-memory share, in percent, minus a
+// penalty for real CPU above packingCPUSoftLimitPercent and a fixed share per
+// sandbox still starting there. Allocated memory is the figure the admission
+// ceiling bounds, so the fullest node by allocation is the one closest to its
+// ceiling. CPU never ADDS to the score: rewarding a busy node packs boots onto
+// the node least able to run them. known is false for a node without a
+// heartbeat.
 func nodePackingScore(n RichNode) (int64, bool) {
 	snapshot := n.Snapshot
 	if snapshot == nil {
 		return 0, false
 	}
-	pressure := int64(snapshot.GetCpuPercent())
+	var score int64
 	if total := snapshot.GetMemoryTotalBytes(); total > 0 {
-		if memoryPercent := int64(snapshot.GetAllocatedMemoryBytes() * 100 / total); memoryPercent > pressure {
-			pressure = memoryPercent
-		}
+		score = int64(snapshot.GetAllocatedMemoryBytes() * 100 / total)
 	}
-	return pressure - int64(startingSandboxLoadPercent)*int64(snapshot.GetSandboxStartingCount()), true
+	if cpu := int64(snapshot.GetCpuPercent()); cpu > packingCPUSoftLimitPercent {
+		score -= (cpu - packingCPUSoftLimitPercent) * packingCPUPenaltyPerPercent
+	}
+	return score - int64(startingSandboxLoadPercent)*int64(snapshot.GetSandboxStartingCount()), true
 }
