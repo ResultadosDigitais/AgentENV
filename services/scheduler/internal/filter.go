@@ -262,7 +262,7 @@ func capacityViolation(s *schedulerv1.NodeSnapshot, limit *config.NodeResourceLi
 			}
 		}
 		if ceilings.MemoryKnown {
-			total := s.GetAllocatedMemoryBytes() + s.GetPausedAllocatedMemoryBytes()
+			total := s.GetAllocatedMemoryBytes() + admission.WeightedPausedMemoryBytes(limit, s.GetPausedAllocatedMemoryBytes())
 			if total > ceilings.MemoryBytes {
 				return ReasonMemoryAllocated
 			}
@@ -501,7 +501,9 @@ func limitViolated(n RichNode, limit *config.NodeResourceLimit) (LimitViolation,
 		}
 	}
 	if ceilings.MemoryKnown {
-		total := s.GetAllocatedMemoryBytes() + s.GetPausedAllocatedMemoryBytes()
+		// Paused memory counts by paused_memory_admission_percent (all of it by
+		// default): a paused sandbox holds no RAM, only its claim to resume.
+		total := s.GetAllocatedMemoryBytes() + admission.WeightedPausedMemoryBytes(limit, s.GetPausedAllocatedMemoryBytes())
 		if total > ceilings.MemoryBytes {
 			return numericViolation(limitMaxAllocatedMemoryIncludingPaused, total, ceilings.MemoryBytes), true
 		}
