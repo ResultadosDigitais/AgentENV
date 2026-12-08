@@ -87,6 +87,13 @@ pub enum SandboxState {
     /// snapshot. The VM stays paused; this state only fences the publication
     /// against resume, delete and deferred chain compaction.
     Publishing,
+    /// A paused sandbox already published for a cold migration to another
+    /// node. The VM stays down and the local artifacts stay on disk until the
+    /// migration is committed (they are deleted) or aborted (back to
+    /// [`Paused`](SandboxState::Paused)). The node stops reporting the sandbox
+    /// in its heartbeat and refuses resume, delete and publication, so the
+    /// target node is the only one that can run it: this state is the fence.
+    MigratingOut,
     Killing,
 }
 
@@ -101,6 +108,7 @@ impl Display for SandboxState {
             SandboxState::Pausing => "pausing",
             SandboxState::Paused => "paused",
             SandboxState::Publishing => "publishing",
+            SandboxState::MigratingOut => "migrating_out",
             SandboxState::Killing => "killing",
         };
         write!(f, "{s}")

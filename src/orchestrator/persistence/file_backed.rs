@@ -169,6 +169,11 @@ impl LoadOutcomes {
 enum PersistedPausedLifecycle {
     Paused,
     Resuming,
+    /// Published for a cold migration and fenced on this node until the
+    /// migration is committed or aborted. A record still in this state at boot
+    /// is discarded: the target node may already run the sandbox, and the
+    /// published snapshot, not these local artifacts, is its durable copy.
+    MigratingOut,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -900,6 +905,16 @@ impl SandboxPersister for FileBackedSandboxPersister {
                 continue;
             }
 
+            if record.lifecycle == PersistedPausedLifecycle::MigratingOut {
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    "discarding paused sandbox record left migrating out; its published snapshot is the durable copy"
+                );
+                self.cleanup_invalid_record(&sandbox_id).await?;
+                outcomes.observe(LoadOutcome::Discarded);
+                continue;
+            }
+
             if record.metadata.virtualization_mode != self.virtualization_mode {
                 warn!(
                     sandbox_id = %sandbox_id,
@@ -1031,6 +1046,20 @@ impl SandboxPersister for FileBackedSandboxPersister {
 
     async fn rollback_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "rolling back paused sandbox to paused");
+        let mut record = self.get_record(sandbox_id).await?;
+        record.lifecycle = PersistedPausedLifecycle::Paused;
+        self.put_record(&record).await
+    }
+
+    async fn mark_migrating_out(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
+        debug!(sandbox_id = %sandbox_id, "marking paused sandbox as migrating out");
+        let mut record = self.get_record(sandbox_id).await?;
+        record.lifecycle = PersistedPausedLifecycle::MigratingOut;
+        self.put_record(&record).await
+    }
+
+    async fn rollback_migrating_out(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
+        debug!(sandbox_id = %sandbox_id, "rolling back migrating-out sandbox to paused");
         let mut record = self.get_record(sandbox_id).await?;
         record.lifecycle = PersistedPausedLifecycle::Paused;
         self.put_record(&record).await
@@ -1925,6 +1954,34 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, sandbox_id);
         assert!(snapshot_root.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrating_out_rollback_keeps_the_record_and_a_boot_discards_it() -> anyhow::Result<()>
+    {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let snapshot_root = temp.path().join("artifacts");
+        let (sandbox_id, _paused_state) = persist_test_record(&persister, &snapshot_root).await?;
+
+        // An aborted migration leaves the record loadable as paused.
+        persister.mark_migrating_out(&sandbox_id).await?;
+        assert_eq!(
+            persister.get_record(&sandbox_id).await?.lifecycle,
+            PersistedPausedLifecycle::MigratingOut
+        );
+        persister.rollback_migrating_out(&sandbox_id).await?;
+        let loaded = persister.load_all(&MockBackendFactory::new()).await?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, sandbox_id);
+
+        // A record still marked at boot is never loaded as resumable: the
+        // target node may already run the sandbox.
+        persister.mark_migrating_out(&sandbox_id).await?;
+        let loaded = persister.load_all(&MockBackendFactory::new()).await?;
+        assert!(loaded.is_empty());
+        assert!(!has_record(&persister, &sandbox_id).await?);
         Ok(())
     }
 

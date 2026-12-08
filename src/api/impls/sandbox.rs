@@ -131,6 +131,7 @@ impl From<SandboxState> for models::SandboxState {
             SandboxState::Pausing
             | SandboxState::Paused
             | SandboxState::Publishing
+            | SandboxState::MigratingOut
             | SandboxState::Snapshotting
             | SandboxState::Forking => Self::Paused,
             _ => Self::Running,
@@ -382,6 +383,30 @@ fn snapshot_info_response(
     SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(info)
 }
 
+/// The snapshot record a paused sandbox's publication writes.
+pub(super) fn paused_snapshot_publish_metadata(
+    metadata: &SandboxMetadata,
+    alias: Option<SnapshotAlias>,
+    volume_snapshots: Vec<SnapshotVolume>,
+) -> SnapshotPublishMetadata {
+    SnapshotPublishMetadata {
+        id: SnapshotId::generate(),
+        alias,
+        source: SnapshotPublishSource::Sandbox {
+            source_sandbox_id: metadata.id.to_string(),
+            source_sandbox_metadata: metadata.user_metadata.clone(),
+        },
+        context: metadata.context.clone(),
+        startup: metadata.startup.clone(),
+        resources: metadata.resources,
+        runtime_versions: metadata.runtime_versions.clone(),
+        virtualization_mode: metadata.virtualization_mode,
+        image_configs: metadata.image_configs.clone(),
+        volume_snapshots,
+        custom_extension_params: metadata.custom_extension_params.clone(),
+    }
+}
+
 /// Publish a PAUSED sandbox's last pause as a durable snapshot.
 ///
 /// Volume backing layers are read before the publication window; the
@@ -413,22 +438,8 @@ async fn publish_paused_snapshot_request(
                 .publish_paused_snapshot(sandbox_id, move |metadata, captured| {
                     let manager = std::sync::Arc::clone(&manager);
                     async move {
-                        let publish_metadata = SnapshotPublishMetadata {
-                            id: SnapshotId::generate(),
-                            alias,
-                            source: SnapshotPublishSource::Sandbox {
-                                source_sandbox_id: metadata.id.to_string(),
-                                source_sandbox_metadata: metadata.user_metadata.clone(),
-                            },
-                            context: metadata.context.clone(),
-                            startup: metadata.startup.clone(),
-                            resources: metadata.resources,
-                            runtime_versions: metadata.runtime_versions.clone(),
-                            virtualization_mode: metadata.virtualization_mode,
-                            image_configs: metadata.image_configs.clone(),
-                            volume_snapshots,
-                            custom_extension_params: metadata.custom_extension_params.clone(),
-                        };
+                        let publish_metadata =
+                            paused_snapshot_publish_metadata(&metadata, alias, volume_snapshots);
                         crate::sandbox::publish_captured_with_receipt(
                             &manager,
                             publish_metadata,
@@ -1626,7 +1637,12 @@ impl Sandboxes<()> for ApiImpl {
                     sandbox_not_found(sandbox_id),
                 ));
             }
-            SandboxState::Pausing | SandboxState::Paused | SandboxState::Publishing => {}
+            // A migrating-out sandbox falls through to the resume, which refuses
+            // it: the node it moved to is the one that can run it.
+            SandboxState::Pausing
+            | SandboxState::Paused
+            | SandboxState::Publishing
+            | SandboxState::MigratingOut => {}
         }
 
         // try to resume the sandbox
@@ -2476,7 +2492,13 @@ impl Sandboxes<()> for ApiImpl {
             Some(match query_params.state[0] {
                 models::SandboxState::Running => vec![SandboxState::Running],
                 models::SandboxState::Paused => {
-                    vec![SandboxState::Paused, SandboxState::Publishing]
+                    // A sandbox migrating out keeps its local paused chain until
+                    // the migration commits, so the layers it cites stay cited.
+                    vec![
+                        SandboxState::Paused,
+                        SandboxState::Publishing,
+                        SandboxState::MigratingOut,
+                    ]
                 }
             })
         } else {
@@ -2586,6 +2608,14 @@ mod tests {
     fn publishing_maps_to_the_paused_wire_state() {
         assert!(matches!(
             models::SandboxState::from(SandboxState::Publishing),
+            models::SandboxState::Paused
+        ));
+    }
+
+    #[test]
+    fn migrating_out_maps_to_the_paused_wire_state() {
+        assert!(matches!(
+            models::SandboxState::from(SandboxState::MigratingOut),
             models::SandboxState::Paused
         ));
     }
