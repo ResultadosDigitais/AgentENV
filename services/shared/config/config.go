@@ -100,6 +100,18 @@ type NodeResourceLimit struct {
 	// only; the including-paused CPU ceiling still needs the explicit cap.
 	MaxAllocatedMemoryMarginBytes *uint64 `json:"max_allocated_memory_margin_bytes"`
 
+	// PausedMemoryAdmissionPercent is the share of the paused sandboxes'
+	// memory reservation that counts toward the including-paused memory
+	// ceiling, from 0 to 100. A paused sandbox does not hold RAM: its memory
+	// was written to the node's paused artifacts, and the reservation only
+	// guarantees that its resume fits on the owner again. Counting all of it
+	// (100, the default and the rollback) reserves memory for every paused
+	// sandbox to resume at the same moment; a lower share bets that only that
+	// fraction resumes together. A resume that no longer fits on its owner is
+	// refused by name and retried, never placed on a full node, because the
+	// active-memory and real-usage limits still apply to it in full.
+	PausedMemoryAdmissionPercent *uint32 `json:"paused_memory_admission_percent"`
+
 	// AdmissionLayers are the VM shapes whose admission is published per node
 	// by the scheduler and read by the gateway's /nodes response. When absent
 	// the default layers (8, 16, 32 and 64 GiB) apply. CPUCount is optional:
@@ -318,6 +330,18 @@ func (l *NodeResourceLimit) ResolvedAdmissionLayers() []AdmissionLayer {
 	return layers
 }
 
+// ResolvedPausedMemoryAdmissionPercent returns the configured share of paused
+// memory that counts toward the including-paused ceiling, defaulting to 100.
+func (l *NodeResourceLimit) ResolvedPausedMemoryAdmissionPercent() uint32 {
+	if l == nil || l.PausedMemoryAdmissionPercent == nil {
+		return 100
+	}
+	if *l.PausedMemoryAdmissionPercent > 100 {
+		return 100
+	}
+	return *l.PausedMemoryAdmissionPercent
+}
+
 // CrossNodeResumeEnabled reports whether a resume may move off its owner.
 func (l *NodeResourceLimit) CrossNodeResumeEnabled() bool {
 	return l != nil && l.CrossNodeResume != nil && *l.CrossNodeResume
@@ -430,6 +454,9 @@ func (l *NodeResourceLimit) Validate() error {
 	}
 	if l.MaxDiskUsedPercent != nil && *l.MaxDiskUsedPercent > 100 {
 		return fmt.Errorf("scheduler.node_resource_limit.max_disk_used_percent must be at most 100, got %d", *l.MaxDiskUsedPercent)
+	}
+	if l.PausedMemoryAdmissionPercent != nil && *l.PausedMemoryAdmissionPercent > 100 {
+		return fmt.Errorf("scheduler.node_resource_limit.paused_memory_admission_percent must be at most 100, got %d", *l.PausedMemoryAdmissionPercent)
 	}
 	if l.MemoryCapacitySource != nil {
 		switch strings.ToLower(strings.TrimSpace(*l.MemoryCapacitySource)) {

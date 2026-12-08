@@ -54,6 +54,8 @@ func NewStrategy(name string) Strategy {
 		return NewRandomStrategy()
 	case "least_loaded":
 		return NewLeastLoadedStrategy()
+	case "most_loaded":
+		return NewMostLoadedStrategy()
 	case "round_robin":
 		fallthrough
 	default:

@@ -4,7 +4,11 @@
 // what keeps the decision and the publication from drifting apart.
 package admission
 
-import "agentenv/services/shared/config"
+import (
+	"math"
+
+	"agentenv/services/shared/config"
+)
 
 // ContractPerNodeCeilingV1 is the marker the per-node payload carries under
 // admission.contract once the including-paused ceilings are computed from the
@@ -25,6 +29,23 @@ const ReasonCapacityUnknown = "capacity_unknown"
 // A smaller margin would let a node admit a shape that leaves no room for the
 // runtime to move, so the leaf refuses it instead of honouring the number.
 const MinAllocatedMemoryMarginBytes = uint64(8) << 30
+
+// WeightedPausedMemoryBytes is the part of a node's paused memory reservation
+// that counts toward the including-paused memory ceiling:
+// paused * paused_memory_admission_percent / 100. With the key absent it is the
+// whole reservation, byte for byte the historical sum.
+func WeightedPausedMemoryBytes(limit *config.NodeResourceLimit, pausedBytes uint64) uint64 {
+	percent := uint64(limit.ResolvedPausedMemoryAdmissionPercent())
+	if percent >= 100 {
+		return pausedBytes
+	}
+	// Multiply first so whole-byte shares stay exact; a reading too large to
+	// multiply without overflow divides first instead.
+	if pausedBytes <= math.MaxUint64/100 {
+		return pausedBytes * percent / 100
+	}
+	return pausedBytes / 100 * percent
+}
 
 // IncludingPausedCeilings is the pair of effective ceilings computed from the
 // node's snapshot at admission time. Applied is false on the legacy path (the

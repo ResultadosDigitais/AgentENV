@@ -204,3 +204,24 @@ func TestIncludingPausedCPUCeilingAppliesTheExplicitCap(t *testing.T) {
 		t.Fatalf("memory ceiling must be unaffected by the cpu cap, got %+v", ceilings)
 	}
 }
+
+func TestWeightedPausedMemoryBytes(t *testing.T) {
+	const gib = uint64(1) << 30
+	quarter := uint32(25)
+	zero := uint32(0)
+	cases := []struct {
+		name  string
+		limit *config.NodeResourceLimit
+		want  uint64
+	}{
+		{"absent key counts all of it", &config.NodeResourceLimit{}, 80 * gib},
+		{"nil limit counts all of it", nil, 80 * gib},
+		{"a quarter", &config.NodeResourceLimit{PausedMemoryAdmissionPercent: &quarter}, 20 * gib},
+		{"zero ignores paused memory", &config.NodeResourceLimit{PausedMemoryAdmissionPercent: &zero}, 0},
+	}
+	for _, tc := range cases {
+		if got := admission.WeightedPausedMemoryBytes(tc.limit, 80*gib); got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
