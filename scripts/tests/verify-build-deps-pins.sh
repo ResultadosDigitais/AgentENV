@@ -14,8 +14,9 @@ lock="${repo_root}/config/build_deps.lock.toml"
 dockerfile="${repo_root}/deploy/docker/Dockerfile.scheduler"
 manifest="${repo_root}/config/deps_manifest.toml"
 cloudbuild="${repo_root}/deploy/cloudbuild/agentenv-build-deps.cloudbuild.yaml"
+integration="${repo_root}/.github/workflows/integration-tests.yml"
 
-for file in "$lock" "$dockerfile" "$manifest" "$cloudbuild"; do
+for file in "$lock" "$dockerfile" "$manifest" "$cloudbuild" "$integration"; do
     if [[ ! -f "$file" ]]; then
         echo "error: missing $file" >&2
         exit 1
@@ -68,6 +69,34 @@ lock_sha() {
         }
         END {
             if (!found && in_file && name == want) print sha
+        }
+    ' "$lock"
+}
+
+lock_image_value() {
+    awk -v want_name="$1" -v want_key="$2" '
+        function reset() { in_image = 0; name = "" }
+        /^\[\[image\]\]/ {
+            reset()
+            in_image = 1
+            next
+        }
+        in_image && /^\[/ {
+            reset()
+            next
+        }
+        in_image && /^name[[:space:]]*=/ {
+            name = $0
+            sub(/^name[[:space:]]*=[[:space:]]*"/, "", name)
+            sub(/".*/, "", name)
+            next
+        }
+        in_image && name == want_name && index($0, want_key " =") == 1 {
+            value = $0
+            sub(/^[^=]*=[[:space:]]*"/, "", value)
+            sub(/".*/, "", value)
+            print value
+            exit
         }
     ' "$lock"
 }
@@ -141,6 +170,64 @@ if ! grep -Fq "_TAG: ${image_tag}" "$cloudbuild"; then
     fail "the Cloud Build _TAG does not match the lock image_tag (${image_tag})"
 else
     echo "ok: the Cloud Build tag matches the lock image_tag"
+fi
+
+# --- Integration-test rootfs mirrored from ghcr.io (GHCR rate-limit follow-up).
+# The agentenv-tests job pulls the suite rootfs from the Artifact Registry
+# mirror by digest instead of ghcr.io, so it never depends on the anonymous
+# GHCR rate limit that failed PR #30 with HTTP 429.
+rootfs_source="$(lock_image_value test-rootfs source_digest)"
+rootfs_repository="$(lock_image_value test-rootfs repository)"
+rootfs_tag="$(lock_image_value test-rootfs tag)"
+rootfs_digest="$(lock_image_value test-rootfs mirror_digest)"
+
+if [[ -z "$rootfs_source" ]]; then
+    fail "config/build_deps.lock.toml has no test-rootfs source_digest"
+elif [[ ! "$rootfs_source" =~ ^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$ ]]; then
+    fail "test-rootfs source_digest is not repo@sha256:<64 hex>: ${rootfs_source}"
+else
+    echo "ok: the lock pins the test rootfs source by digest"
+fi
+
+if [[ -z "$rootfs_repository" ]]; then
+    fail "config/build_deps.lock.toml has no test-rootfs repository"
+elif ! grep -Fq "_TEST_ROOTFS_IMAGE: ${rootfs_repository}" "$cloudbuild"; then
+    fail "the Cloud Build _TEST_ROOTFS_IMAGE does not match the lock repository (${rootfs_repository})"
+else
+    echo "ok: the Cloud Build mirror targets the lock test-rootfs repository"
+fi
+
+if [[ -z "$rootfs_tag" ]]; then
+    fail "config/build_deps.lock.toml has no test-rootfs tag"
+elif [[ ! "$rootfs_tag" =~ ^noble-[0-9a-f]{12}$ ]]; then
+    fail "test-rootfs tag is not noble-<12 hex>: ${rootfs_tag}"
+elif [[ "$rootfs_source" != *"${rootfs_tag#noble-}"* ]]; then
+    fail "test-rootfs tag (${rootfs_tag}) does not match the source_digest prefix"
+else
+    echo "ok: the test-rootfs tag matches the pinned source digest"
+fi
+
+if [[ -z "$rootfs_digest" ]]; then
+    fail "config/build_deps.lock.toml has no test-rootfs mirror_digest"
+elif [[ ! "$rootfs_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    fail "test-rootfs mirror_digest is not a sha256 digest: ${rootfs_digest}"
+fi
+
+if ! grep -Fq 'config/build_deps.lock.toml' "$integration"; then
+    fail "integration-tests.yml does not read the test rootfs reference from config/build_deps.lock.toml"
+else
+    echo "ok: integration-tests.yml resolves the test rootfs from the lock"
+fi
+
+if [[ "$rootfs_digest" == "$zero_digest" ]]; then
+    cat >&2 <<EOF
+error: test-rootfs mirror_digest is still the placeholder in config/build_deps.lock.toml.
+Mirror the integration-test rootfs once and commit the digest the build prints:
+  gcloud builds submit --project rd-sre-stg-01 --config deploy/cloudbuild/agentenv-build-deps.cloudbuild.yaml --substitutions _TAG=${image_tag},_ROOTFS_TAG=${rootfs_tag},_TEST_ROOTFS_SOURCE=${rootfs_source},_TEST_ROOTFS_IMAGE=${rootfs_repository} .
+  gcloud artifacts docker images describe ${rootfs_repository}:${rootfs_tag} --format='get(image_summary.digest)'
+Then set mirror_digest in config/build_deps.lock.toml and re-run this check.
+EOF
+    failures=1
 fi
 
 if ! grep -Fq 'COPY --from=reserve /grpc_health_probe' "$dockerfile"; then
