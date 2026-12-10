@@ -35,8 +35,67 @@ permissions:
 jobs:
   agentenv-tests:
     runs-on: ubuntu-latest
+    # The suite rootfs comes from the private Artifact Registry mirror by
+    # digest, so the job federates through workload identity instead of pulling
+    # ghcr.io anonymously (the anonymous pull failed PR #30 with HTTP 429).
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Authenticate to Artifact Registry through workload identity
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: projects/627931310875/locations/global/workloadIdentityPools/pf-gha-agentenv-fork/providers/services-ci
+          service_account: gha-agentenv-fork-ci@rd-sre-stg-01.iam.gserviceaccount.com
+      - name: Configure Docker for the test rootfs registry
+        run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+      - name: Log in to the test rootfs registry for the runtime
+        run: gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin us-central1-docker.pkg.dev
+      - name: Resolve the mirrored test rootfs
+        run: |
+          set -euo pipefail
+          lock=config/build_deps.lock.toml
+          read -r repository mirror_digest < <(awk '
+            function trim(value) {
+              sub(/^[[:space:]]+/, "", value)
+              sub(/[[:space:]]+$/, "", value)
+              return value
+            }
+            function unquote(value) {
+              value = trim(value)
+              if (value ~ /^".*"$/) {
+                value = substr(value, 2, length(value) - 2)
+              }
+              return value
+            }
+            /^[[:space:]]*\[\[image\]\][[:space:]]*$/ { in_image = 1; name = ""; repo = ""; digest = ""; next }
+            in_image && /^[[:space:]]*\[/ { in_image = 0 }
+            in_image && /^[[:space:]]*name[[:space:]]*=/ { name = unquote(substr($0, index($0, "=") + 1)) }
+            in_image && /^[[:space:]]*repository[[:space:]]*=/ { repo = unquote(substr($0, index($0, "=") + 1)) }
+            in_image && /^[[:space:]]*mirror_digest[[:space:]]*=/ { digest = unquote(substr($0, index($0, "=") + 1)) }
+            in_image && name == "test-rootfs" && repo != "" && digest != "" { print repo, digest; exit }
+          ' "$lock")
+          if [[ -z "${repository:-}" || -z "${mirror_digest:-}" ]]; then
+            echo "error: config/build_deps.lock.toml has no test-rootfs repository/mirror_digest" >&2
+            exit 1
+          fi
+          if [[ ! "$mirror_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "error: test-rootfs mirror_digest is not a sha256 digest: ${mirror_digest}" >&2
+            exit 1
+          fi
+          if [[ "$mirror_digest" == "sha256:$(printf '0%.0s' {1..64})" ]]; then
+            echo "error: test-rootfs mirror_digest is still the placeholder in config/build_deps.lock.toml." >&2
+            echo "Mirror the rootfs once and commit the digest the build prints:" >&2
+            echo "  gcloud builds submit --project rd-sre-stg-01 --config deploy/cloudbuild/agentenv-build-deps.cloudbuild.yaml --substitutions _TAG=v0.4.46-1.15.1-patch-v1,_ROOTFS_TAG=noble-4c2d74092d4a,_TEST_ROOTFS_SOURCE=ghcr.io/linuxserver/baseimage-ubuntu@sha256:4c2d74092d4a5b404233a4bf567ef63f5088e4c1e9e113e71635dc3a63adc882,_TEST_ROOTFS_IMAGE=us-central1-docker.pkg.dev/rd-sre-stg-01/agentenv/agentenv-test-rootfs ." >&2
+            echo "  gcloud artifacts docker images describe us-central1-docker.pkg.dev/rd-sre-stg-01/agentenv/agentenv-test-rootfs:noble-4c2d74092d4a --format='get(image_summary.digest)'" >&2
+            exit 1
+          fi
+          echo "AENV_TEST_ROOTFS_IMAGE=${repository}@${mirror_digest}" >> "$GITHUB_ENV"
+          echo "resolved test rootfs ${repository}@${mirror_digest}"
       - uses: ./.github/actions/rust-ci-setup
         with:
           ci_deps_target: ci-deps
@@ -44,6 +103,23 @@ jobs:
         with:
           ghcr_username: ${{ github.actor }}
           ghcr_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prove the registry credentials are present
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          path = os.path.expanduser("~/.docker/config.json")
+          try:
+              with open(path) as handle:
+                  cfg = json.load(handle)
+          except FileNotFoundError:
+              sys.exit(f"missing {path}")
+          auths = cfg.get("auths") or {}
+          for host in ("us-central1-docker.pkg.dev", "ghcr.io"):
+              print(f"{host}: {'present' if host in auths else 'absent'}")
+          if "us-central1-docker.pkg.dev" not in auths:
+              sys.exit("the runtime registry credential entry is missing")
+          PY
       - name: AgentEnv Integration tests
         run: sg kvm -c "make test-agent-integration PROFILE=debug"
       - uses: ./.github/actions/sandbox-artifacts-cleanup

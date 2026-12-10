@@ -23,6 +23,32 @@ image_tag = "v0.4.46-1.15.1-patch-v1"
 # Dockerfile pins the same value as BUILD_DEPS_DIGEST.
 image_digest = "sha256:8f2131306de394ab21b5ff9b2a519251dddee0718a28ed0587c64f3774fbcbdd"
 
+# Integration-test rootfs (GHCR rate-limit follow-up). The agentenv-tests job
+# used to pull ghcr.io/linuxserver/baseimage-ubuntu:noble unauthenticated and
+# failed PR #30 twice with HTTP 429 TOOMANYREQUESTS. The same image is mirrored
+# by the Cloud Build below and pinned here by digest, so the suite pulls from
+# the private Artifact Registry repository instead of ghcr.io.
+#
+# The [[image]] block MUST stay before the first [[file]]: the staging script
+# keeps per-file state and would absorb these keys into the last file entry,
+# corrupting the kernel pin.
+#
+# To renew: re-measure the source index digest of the upstream tag, set
+# source_digest and tag here, run the owner command in
+# deploy/cloudbuild/agentenv-build-deps.cloudbuild.yaml, then commit the
+# digest it prints as mirror_digest. While mirror_digest is the zero
+# placeholder, the agentenv-tests job and verify-build-deps-pins.sh fail
+# closed with the exact command.
+[[image]]
+name = "test-rootfs"
+source_digest = "ghcr.io/linuxserver/baseimage-ubuntu@sha256:4c2d74092d4a5b404233a4bf567ef63f5088e4c1e9e113e71635dc3a63adc882"
+repository = "us-central1-docker.pkg.dev/rd-sre-stg-01/agentenv/agentenv-test-rootfs"
+tag = "noble-4c2d74092d4a"
+# Digest printed when the mirror was published on 2026-12-10 by docker
+# pull/tag/push from the source_digest above (same method as the
+# mirror-test-rootfs Cloud Build step).
+mirror_digest = "sha256:18f14dc361360b2d642c9cf82941863c5635e33749364b8e5ee75148c0bf3b55"
+
 # grpc_health_probe v0.4.46, amd64. Same digest the scheduler Dockerfile
 # verified before the reserve existed.
 [[file]]
