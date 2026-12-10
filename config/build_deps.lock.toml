@@ -44,7 +44,10 @@ name = "test-rootfs"
 source_digest = "ghcr.io/linuxserver/baseimage-ubuntu@sha256:4c2d74092d4a5b404233a4bf567ef63f5088e4c1e9e113e71635dc3a63adc882"
 repository = "us-central1-docker.pkg.dev/rd-sre-stg-01/agentenv/agentenv-test-rootfs"
 tag = "noble-4c2d74092d4a"
-mirror_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# Digest printed when the mirror was published on 2026-12-10 by docker
+# pull/tag/push from the source_digest above (same method as the
+# mirror-test-rootfs Cloud Build step).
+mirror_digest = "sha256:18f14dc361360b2d642c9cf82941863c5635e33749364b8e5ee75148c0bf3b55"
 
 # grpc_health_probe v0.4.46, amd64. Same digest the scheduler Dockerfile
 # verified before the reserve existed.
