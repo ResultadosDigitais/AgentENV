@@ -176,6 +176,54 @@ func EvaluateShapeAdmission(n RichNode, memoryBytes uint64, cpuCount uint32, lim
 	return reason == "", reason
 }
 
+// EvaluateShapeMemoryAdmission decides whether an arbitrary shape fits the
+// MEMORY ceiling of the node, and nothing else. It is the rule the "memory"
+// shape admission mode enforces on create and resume (OPSAI-10759): the memory
+// of every microVM of a node is charged to the runtime cgroup, so overshooting
+// that ceiling is an OOM kill of the runtime that takes every sandbox of the
+// node with it. CPU is compressible and the disk and starting cap protect other
+// resources; the memory mode leaves them observed so a busy CPU cannot defer a
+// resume the way "on" did on 06/11/2026.
+func EvaluateShapeMemoryAdmission(n RichNode, memoryBytes uint64, cpuCount uint32, limit *config.NodeResourceLimit) (bool, string) {
+	if limit == nil || n.Snapshot == nil {
+		return true, ""
+	}
+	capacity, _ := capacityMemoryBytes(n.Snapshot, n.Capacity, limit)
+	reason := memoryCeilingViolation(projectSnapshotForShape(n.Snapshot, memoryBytes, cpuCount), limit, capacity)
+	return reason == "", reason
+}
+
+// memoryCeilingViolation applies the memory checks of capacityViolation, in
+// their published order (allocated, used, including-paused), against an
+// already-projected snapshot. It is a separate function and never a refactor of
+// capacityViolation: the full rule keeps its published precedence for "on" and
+// for the per-layer verdict, and the memory mode decides exactly these three.
+func memoryCeilingViolation(s *schedulerv1.NodeSnapshot, limit *config.NodeResourceLimit, capacity uint64) string {
+	if limit == nil || s == nil {
+		return ""
+	}
+	ceilings, ceilingReason := admission.IncludingPausedCeilingsOf(limit, s.GetMemoryTotalBytes(), s.GetCpuCount())
+	if ceilingReason != "" {
+		return ceilingReason
+	}
+	if capacity == 0 && !ceilings.Applied {
+		return ""
+	}
+	if _, _, over := memoryAllocatedCheck(s, limit, capacity, s.GetAllocatedMemoryBytes()); over {
+		return ReasonMemoryAllocated
+	}
+	if _, _, over := memoryUsedCheck(s, limit, capacity); over {
+		return ReasonMemoryUsed
+	}
+	if ceilings.MemoryKnown {
+		total := s.GetAllocatedMemoryBytes() + admission.WeightedPausedMemoryBytes(limit, s.GetPausedAllocatedMemoryBytes())
+		if total > ceilings.MemoryBytes {
+			return ReasonMemoryAllocated
+		}
+	}
+	return ""
+}
+
 // EvaluateLayerAdmission decides whether one VM shape fits on the node. It is
 // the only place the published verdict is computed; the gateway serializes it
 // and the contract test compares the service output with this function.

@@ -129,7 +129,11 @@ type NodeResourceLimit struct {
 	// per-layer verdict; "shadow" evaluates the rule and publishes the verdict
 	// and the shadow outcomes while deciding exactly like "off"; "off" is the
 	// kill switch that restores the pre-OPSAI-6200 routing and publishes
-	// nothing.
+	// nothing; "memory" (OPSAI-10759) publishes the same verdict and decides
+	// ONLY the memory ceiling (allocated, used and including-paused), leaving
+	// CPU, disk and the starting cap observed — the memory of every microVM is
+	// charged to the runtime cgroup, so an observed memory ceiling is an OOM
+	// that takes every sandbox of the node.
 	ShapeAdmission *string `json:"shape_admission"`
 	// MemoryUsedMeter selects the node memory figure max_memory_used_percent
 	// compares: "raw" (default) is memory_used_bytes, the cgroup
@@ -200,10 +204,16 @@ const (
 	// "on" decides by the shape rule, "off" restores the pre-OPSAI-6200 routing
 	// and "shadow" evaluates the rule and records a verdict while deciding
 	// exactly like "off", so the rule can be measured for 24 h before it
-	// starts rejecting.
+	// starts rejecting. "memory" (OPSAI-10759) closes the one hole that made a
+	// resume on an over-full owner admissible: it decides the memory ceiling
+	// (allocated, used and including-paused) on create AND resume while leaving
+	// every other layer observed, because memory is the only non-compressible
+	// resource whose overshoot is an OOM of the runtime cgroup that takes every
+	// microVM of the node.
 	ShapeAdmissionOn     = "on"
 	ShapeAdmissionOff    = "off"
 	ShapeAdmissionShadow = "shadow"
+	ShapeAdmissionMemory = "memory"
 
 	// DefaultGatewayRequestTimeout is the gateway request timeout applied when
 	// gateway.request_timeout is absent.
@@ -273,9 +283,9 @@ func (l *NodeResourceLimit) ResolvedMemoryUsedMeter() string {
 	}
 }
 
-// ResolvedShapeAdmission returns "on", "off" or "shadow", defaulting to "on".
-// Unknown values resolve to "on" so a typo cannot silently disable the rule;
-// Validate rejects them at startup.
+// ResolvedShapeAdmission returns "on", "off", "shadow" or "memory",
+// defaulting to "on". Unknown values resolve to "on" so a typo cannot silently
+// disable the rule; Validate rejects them at startup.
 func (l *NodeResourceLimit) ResolvedShapeAdmission() string {
 	if l == nil || l.ShapeAdmission == nil {
 		return ShapeAdmissionOn
@@ -285,6 +295,8 @@ func (l *NodeResourceLimit) ResolvedShapeAdmission() string {
 		return ShapeAdmissionOff
 	case ShapeAdmissionShadow:
 		return ShapeAdmissionShadow
+	case ShapeAdmissionMemory:
+		return ShapeAdmissionMemory
 	default:
 		return ShapeAdmissionOn
 	}
@@ -303,12 +315,20 @@ func (l *NodeResourceLimit) ShapeAdmissionShadow() bool {
 	return l.ResolvedShapeAdmission() == ShapeAdmissionShadow
 }
 
+// ShapeAdmissionMemoryEnforced reports whether the mode decides ONLY the
+// memory ceiling on create and resume while the other layers stay observed.
+// It is the OPSAI-10759 mode: the runtime cgroup bounds the memory of every
+// microVM, so that ceiling can never be a mere observation.
+func (l *NodeResourceLimit) ShapeAdmissionMemoryEnforced() bool {
+	return l.ResolvedShapeAdmission() == ShapeAdmissionMemory
+}
+
 // ShapeAdmissionObserved reports whether the shape rule is evaluated at all,
 // publishing the per-layer verdict and recording shadow outcomes. It is true
-// in "on" and "shadow", false in "off".
+// in "on", "shadow" and "memory", false in "off".
 func (l *NodeResourceLimit) ShapeAdmissionObserved() bool {
 	switch l.ResolvedShapeAdmission() {
-	case ShapeAdmissionOn, ShapeAdmissionShadow:
+	case ShapeAdmissionOn, ShapeAdmissionShadow, ShapeAdmissionMemory:
 		return true
 	default:
 		return false
@@ -474,9 +494,9 @@ func (l *NodeResourceLimit) Validate() error {
 	}
 	if l.ShapeAdmission != nil {
 		switch strings.ToLower(strings.TrimSpace(*l.ShapeAdmission)) {
-		case ShapeAdmissionOn, ShapeAdmissionOff, ShapeAdmissionShadow:
+		case ShapeAdmissionOn, ShapeAdmissionOff, ShapeAdmissionShadow, ShapeAdmissionMemory:
 		default:
-			return fmt.Errorf("scheduler.node_resource_limit.shape_admission must be one of on, off, shadow, got %q", *l.ShapeAdmission)
+			return fmt.Errorf("scheduler.node_resource_limit.shape_admission must be one of on, off, shadow, memory, got %q", *l.ShapeAdmission)
 		}
 	}
 	if l.AdmissionReservation != nil {
