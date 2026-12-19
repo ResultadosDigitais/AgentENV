@@ -199,13 +199,13 @@ jobs:
         with:
           node-version: "24"
       - name: Install e2b CLI
-        run: npm install -g @e2b/cli
+        run: npm install -g @e2b/cli@2.24.0
       - name: Install Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install e2b Python SDK
-        run: python3 -m pip install --upgrade e2b e2b-code-interpreter
+        run: python3 -m pip install e2b==2.64.0 e2b-code-interpreter==2.11.10
       - name: Prepare BuildKit test client
         run: make build-aenv
       - name: Install BuildKit test client
