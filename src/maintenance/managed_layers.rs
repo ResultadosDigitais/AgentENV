@@ -855,12 +855,14 @@ struct VolumeSnapshotCitation {
     layers: Vec<LayerCitation>,
 }
 
-/// An `OverlaybdLayerRef`: either a layer this repository stores or one an
-/// external registry holds.
+/// An `OverlaybdLayerRef`. Both kinds cite: a sandbox resumed on another node
+/// reads this repository's layers as remote lowers, and its next publish records
+/// them as `External`. A digest another registry holds names no object here, so
+/// citing it keeps nothing.
 #[derive(Deserialize)]
 enum LayerCitation {
     Managed(ManagedLayerCitation),
-    External(serde::de::IgnoredAny),
+    External(ManagedLayerCitation),
 }
 
 #[derive(Deserialize)]
@@ -892,9 +894,8 @@ impl SnapshotCitation {
 
 fn collect_refs(layers: Vec<LayerCitation>, cited: &mut BTreeSet<String>) {
     for layer in layers {
-        if let LayerCitation::Managed(layer) = layer {
-            cited.insert(layer.digest);
-        }
+        let (LayerCitation::Managed(layer) | LayerCitation::External(layer)) = layer;
+        cited.insert(layer.digest);
     }
 }
 
