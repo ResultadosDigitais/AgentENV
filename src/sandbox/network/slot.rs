@@ -213,6 +213,18 @@ struct NamespaceSetup {
     netns_dir: PathBuf,
 }
 
+/// Arguments that create the guest TAP owned by the runtime UID.
+///
+/// Firecracker attaches to `tap0` with no capabilities. Ubuntu 7.0.0-1024 refuses
+/// that attach when the persistent device has no owner, so the owner is explicit.
+fn tap_create_args(owner: nix::unistd::Uid) -> Vec<String> {
+    ["tuntap", "add", "tap0", "mode", "tap", "user"]
+        .into_iter()
+        .map(String::from)
+        .chain([owner.to_string()])
+        .collect()
+}
+
 impl Slot {
     fn host_veth_name(idx: u32) -> String {
         format!("{HOST_VETH_PREFIX}{idx}")
@@ -533,7 +545,7 @@ impl Slot {
             &[crate::privileges::CAP_NET_ADMIN],
             || {
                 Command::new("ip")
-                    .args(["tuntap", "add", "tap0", "mode", "tap"])
+                    .args(tap_create_args(nix::unistd::Uid::effective()))
                     .status()
                     .context("Failed to execute ip tuntap")
             },
@@ -1234,6 +1246,16 @@ mod tests {
         command_stdout("ip", &["-o", "link", "show", &veth_name])
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
+    }
+
+    #[test]
+    fn guest_tap_is_created_with_the_runtime_uid_as_owner() {
+        let args = tap_create_args(nix::unistd::Uid::from_raw(1001));
+
+        assert_eq!(
+            args,
+            ["tuntap", "add", "tap0", "mode", "tap", "user", "1001"]
+        );
     }
 
     fn unused_test_slot() -> Slot {
