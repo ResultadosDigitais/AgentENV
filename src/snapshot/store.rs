@@ -10,6 +10,7 @@ use overlaybd::layer_metadata::read_overlaybd_layer_uuid;
 use tracing::{debug, info, warn};
 
 use super::image_export::acr::{AcrDiskImageExporter, DiskImageSubject, SnapshotOciConfigInput};
+use super::published_layers::{LayerExport, LayerFileId, PublishedLayers};
 use super::recontainerize::{prepare_layer_upload_with, PreparedLayerUpload};
 use super::{
     CommittedAttachedDrive, ExternalLayer, ManagedLayer, OverlaybdLayerRef,
@@ -415,6 +416,10 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         if !dense_export::should_dense_export_layer(&canonical) {
             return self.store_layer(&canonical, None, role).await;
         }
+        let file = layer_file_id(&canonical, LayerExport::Dense)?;
+        if let Some(layer) = self.reuse_published(&file, role).await? {
+            return Ok(layer);
+        }
         // Staged where the repository stores it without another copy.
         let dense_temp = self.repository.staging_file()?;
         let descriptor = write_dense_overlaybd_layer_to_file(&canonical, dense_temp.path())
@@ -437,7 +442,9 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         .await?;
         upload.retain_source(dense_temp);
         // Dense-exported layers never carry a layer uuid, recontainerized or not.
-        self.put_prepared(upload, None, role).await
+        let layer = self.put_prepared(upload, None, role).await?;
+        self.remember_published(file, &layer);
+        Ok(layer)
     }
 
     /// Stores one local layer. A `descriptor` from the capture side is
@@ -490,6 +497,10 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                 });
             }
         }
+        let file = layer_file_id(&canonical, LayerExport::Direct)?;
+        if let Some(layer) = self.reuse_published(&file, role).await? {
+            return Ok(layer);
+        }
         // Recontainerizing changes the bytes, so `prepare_layer_upload_with`
         // re-hashes its output instead of trusting the descriptor.
         let upload = prepare_layer_upload_with(&canonical, self.compression, descriptor, || {
@@ -497,7 +508,40 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         })
         .await?;
         let uuid = overlaybd_layer_uuid(upload.path());
-        self.put_prepared(upload, uuid, role).await
+        let layer = self.put_prepared(upload, uuid, role).await?;
+        self.remember_published(file, &layer);
+        Ok(layer)
+    }
+
+    /// The layer an earlier publication stored for this very file, as long as
+    /// the repository still holds it. Skips the compression that would only
+    /// rediscover its digest; no upload is prepared, so P2P gets no copy of it.
+    async fn reuse_published(
+        &mut self,
+        file: &LayerFileId,
+        role: LayerRole,
+    ) -> RepositoryResult<Option<ManagedLayer>> {
+        let Some(layer) = PublishedLayers::shared().get(file, self.compression) else {
+            return Ok(None);
+        };
+        if !self.layer_is_present(&layer.digest, role).await? {
+            return Ok(None);
+        }
+        self.layers_reused += 1;
+        self.reused_digests.push(layer.digest.clone());
+        debug!(
+            digest = %layer.digest,
+            role = ?role,
+            "reusing managed layer published from the same local file"
+        );
+        Ok(Some(layer))
+    }
+
+    /// Raw layers are already recognized by their capture descriptor.
+    fn remember_published(&self, file: LayerFileId, layer: &ManagedLayer) {
+        if !matches!(self.compression, OverlaybdCompactOutput::Raw) {
+            PublishedLayers::shared().remember(file, self.compression, layer.clone());
+        }
     }
 
     /// The layer's digest and size describe exactly the prepared (possibly
@@ -541,6 +585,17 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         self.local_layers.push(upload);
         Ok(layer)
     }
+}
+
+fn layer_file_id(source: &Path, export: LayerExport) -> RepositoryResult<LayerFileId> {
+    std::fs::metadata(source)
+        .map(|file| LayerFileId::new(&file, export))
+        .map_err(|error| {
+            RepositoryError::backend(
+                format!("read managed layer metadata '{}'", source.display()),
+                error,
+            )
+        })
 }
 
 fn canonicalize(source: &Path) -> RepositoryResult<std::path::PathBuf> {
