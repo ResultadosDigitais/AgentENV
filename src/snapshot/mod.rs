@@ -7,6 +7,7 @@ mod manager;
 pub mod mock;
 pub(crate) mod p2p;
 pub(crate) mod publish;
+mod published_layers;
 pub(crate) mod recontainerize;
 pub(crate) mod resolver;
 pub(crate) mod runtime_support;

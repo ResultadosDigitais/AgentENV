@@ -12,11 +12,13 @@ use overlaybd::virtual_file::VirtualFile;
 use overlaybd::zfile::{is_zfile, CompressArgs, CompressOptions, ZFileCompactWriter};
 use tempfile::TempDir;
 
+use crate::cfg::OverlaybdCompressionAlgorithm;
 use crate::digest::FileDigest;
+use crate::overlaybd::OverlaybdCompactOutput;
 use crate::repository::backends::PosixFsRepository;
 use crate::repository::{BlobKey, LayerRole};
 use crate::snapshot::mock::write_mock_built_artifacts;
-use crate::snapshot::store::store_snapshot;
+use crate::snapshot::store::{store_snapshot, LayerStore};
 use crate::snapshot::{
     CommittedAttachedDrive, SnapshotId, SnapshotPublishMetadata, SNAPSHOT_ARTIFACT_LAYOUT,
 };
@@ -459,4 +461,129 @@ async fn store_snapshot_republish_reuses_every_managed_layer() {
         second.bytes_uploaded > 0,
         "the snapshot-scoped files are still written"
     );
+}
+
+/// A store that compresses what it publishes, as the OSS repository does.
+fn compressing_store(repository: &PosixFsRepository) -> LayerStore<'_, PosixFsRepository> {
+    let mut store = LayerStore::new(repository);
+    store.compression = OverlaybdCompactOutput::ZFile {
+        algorithm: OverlaybdCompressionAlgorithm::Lz4,
+        workers: 1,
+    };
+    store
+}
+
+/// Writes a sealed raw layer whose first page is filled with `byte`: a sparse
+/// one as a live delta leaves it, or a dense one as compaction does.
+async fn write_sealed_layer(path: &std::path::Path, byte: u8, sparse: bool) {
+    if sparse {
+        let data: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(path).expect("create layer"));
+        let layer = LSMTFile::create(data, None, 2 * 4096, true)
+            .await
+            .expect("create sparse layer");
+        layer.write_at(0, &[byte; 4096]).await.expect("write layer");
+        layer.close_seal().await.expect("seal layer");
+        return;
+    }
+    let data = Arc::new(LocalFile::new(path.with_extension("data")).expect("create layer data"));
+    let index = Arc::new(LocalFile::new(path.with_extension("index")).expect("create layer index"));
+    let layer = LSMTFile::create(data, Some(index), 2 * 4096, false)
+        .await
+        .expect("create dense layer");
+    layer.write_at(0, &[byte; 4096]).await.expect("write layer");
+    let output: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(path).expect("create layer"));
+    layer
+        .commit_with_args(CommitArgs::new(output))
+        .await
+        .expect("commit layer");
+}
+
+/// The next pause adopts the layer by hard link, under another path. Only a
+/// compression prepares an upload, so an empty list proves there was none.
+#[tokio::test]
+async fn a_published_layer_is_not_compressed_again_under_its_next_path() {
+    for sparse in [false, true] {
+        let tempdir = TempDir::new().expect("tempdir");
+        let repository = test_repository(&tempdir.path().join("repository"));
+        let captured = tempdir.path().join("captured.commit");
+        write_sealed_layer(&captured, 0x11, sparse).await;
+        let mut first = compressing_store(&repository);
+        let published = first
+            .store_descriptorless_layer(&captured, LayerRole::Rootfs)
+            .await
+            .expect("first publication");
+        assert_eq!((first.layers_uploaded, first.local_layers.len()), (1, 1));
+
+        let adopted = tempdir.path().join("adopted.commit");
+        fs::hard_link(&captured, &adopted).expect("adopt layer");
+        fs::remove_file(&captured).expect("drop the captured path");
+        let mut second = compressing_store(&repository);
+        let reused = second
+            .store_descriptorless_layer(&adopted, LayerRole::Rootfs)
+            .await
+            .expect("second publication");
+
+        assert_eq!(reused.digest, published.digest);
+        assert_eq!(reused.size, published.size);
+        assert_eq!(second.reused_digests, vec![published.digest]);
+        assert_eq!((second.layers_uploaded, second.bytes_uploaded), (0, 0));
+        assert!(second.local_layers.is_empty(), "nothing was compressed");
+    }
+}
+
+/// The collector may remove a layer between two publications.
+#[tokio::test]
+async fn a_published_layer_the_repository_lost_is_uploaded_again() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let root = tempdir.path().join("repository");
+    let repository = test_repository(&root);
+    let captured = tempdir.path().join("captured.commit");
+    write_sealed_layer(&captured, 0x22, false).await;
+    let published = compressing_store(&repository)
+        .store_layer(&captured, None, LayerRole::Memory)
+        .await
+        .expect("first publication");
+    let stored = root.join(
+        BlobKey::Layer {
+            digest: published.digest.clone(),
+            role: LayerRole::Memory,
+        }
+        .posix_path(),
+    );
+    fs::remove_file(&stored).expect("collect the stored layer");
+
+    let mut second = compressing_store(&repository);
+    let again = second
+        .store_layer(&captured, None, LayerRole::Memory)
+        .await
+        .expect("second publication");
+
+    assert_eq!(again.digest, published.digest);
+    assert_eq!((second.layers_uploaded, second.layers_reused), (1, 0));
+    assert!(stored.exists(), "the layer is stored again");
+}
+
+/// Compaction writes another file where the old one was.
+#[tokio::test]
+async fn another_file_under_a_published_path_is_compressed() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let repository = test_repository(&tempdir.path().join("repository"));
+    let layer = tempdir.path().join("layer.commit");
+    write_sealed_layer(&layer, 0x33, false).await;
+    let before = compressing_store(&repository)
+        .store_layer(&layer, None, LayerRole::Memory)
+        .await
+        .expect("first publication");
+    let compacted = tempdir.path().join("compacted.commit");
+    write_sealed_layer(&compacted, 0x44, false).await;
+    fs::rename(&compacted, &layer).expect("replace the layer");
+
+    let mut second = compressing_store(&repository);
+    let after = second
+        .store_layer(&layer, None, LayerRole::Memory)
+        .await
+        .expect("second publication");
+
+    assert_ne!(after.digest, before.digest);
+    assert_eq!((second.layers_uploaded, second.layers_reused), (1, 0));
 }
