@@ -278,6 +278,9 @@ impl PendingDigest {
 
     /// Stops the background computation and resolves the handle with an error.
     pub fn cancel(&self) {
+        if self.state.result.borrow().is_some() {
+            return;
+        }
         self.state.cancelled.store(true, Ordering::SeqCst);
         if let Some(follower) = self.state.follower.as_ref() {
             follower.cancel();
@@ -364,6 +367,7 @@ struct FollowerState {
     finished: bool,
     broken: bool,
     cancelled: bool,
+    reader_cancelled: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -372,6 +376,7 @@ pub(crate) struct FollowSnapshot {
     pub(crate) finished: bool,
     pub(crate) broken: bool,
     pub(crate) cancelled: bool,
+    pub(crate) reader_cancelled: bool,
 }
 
 impl FollowerSignal {
@@ -383,6 +388,7 @@ impl FollowerSignal {
                 finished: false,
                 broken: false,
                 cancelled: false,
+                reader_cancelled: false,
             }),
             cv: Condvar::new(),
         }
@@ -398,6 +404,7 @@ impl FollowerSignal {
             finished: state.finished,
             broken: state.broken,
             cancelled: state.cancelled,
+            reader_cancelled: state.reader_cancelled,
         }
     }
 
@@ -452,9 +459,30 @@ impl FollowerSignal {
         self.cv.notify_all();
     }
 
+    /// Stops readers that follow the growing file for an early upload without
+    /// cancelling the capture writer or its digest follower.
+    pub(crate) fn cancel_readers(&self) {
+        let mut state = self.lock();
+        state.reader_cancelled = true;
+        self.cv.notify_all();
+    }
+
     fn wait_for_progress(&self, last_written: u64) -> FollowSnapshot {
         let mut state = self.lock();
         while state.written == last_written && !state.finished && !state.broken && !state.cancelled
+        {
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        Self::snapshot_from(*state)
+    }
+
+    fn wait_for_reader_progress(&self, last_written: u64) -> FollowSnapshot {
+        let mut state = self.lock();
+        while state.written == last_written
+            && !state.finished
+            && !state.broken
+            && !state.cancelled
+            && !state.reader_cancelled
         {
             state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
@@ -564,6 +592,128 @@ fn run_file_follower(
         }
         let _ = signal.wait_for_progress(snapshot.written);
     }
+}
+
+/// A second read of a capture file, limited to the bytes the writer already
+/// confirmed as written in file-offset order. It feeds the provisional upload
+/// without ever waiting on or slowing the capture writer.
+pub(crate) struct FollowingFile {
+    path: PathBuf,
+    file: fs::File,
+    signal: Arc<FollowerSignal>,
+    position: u64,
+}
+
+impl FollowingFile {
+    /// Opens `path` before the writer starts or renames it, so the descriptor
+    /// follows the same inode through the capture.
+    #[cfg(test)]
+    pub(crate) fn open(path: &Path, signal: Arc<FollowerSignal>) -> io::Result<Self> {
+        let file = fs::File::open(path)?;
+        Ok(Self::from_file(path.to_path_buf(), file, signal))
+    }
+
+    pub(crate) fn from_file(path: PathBuf, file: fs::File, signal: Arc<FollowerSignal>) -> Self {
+        Self {
+            path,
+            file,
+            signal,
+            position: 0,
+        }
+    }
+
+    /// The next confirmed chunk, allocated at the exact confirmed length.
+    /// `Ok(None)` means the capture finished and every confirmed byte was read.
+    pub(crate) fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            let snapshot = self.signal.snapshot();
+            if snapshot.reader_cancelled {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "growing file follower cancelled",
+                ));
+            }
+            if snapshot.cancelled {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "capture cancelled while following growing file",
+                ));
+            }
+            if snapshot.broken {
+                return Err(io::Error::other(format!(
+                    "capture file '{}' is not written in order; early upload cannot follow it",
+                    self.path.display()
+                )));
+            }
+            if self.position < snapshot.written {
+                let want = usize::try_from(
+                    (snapshot.written - self.position).min(DIGEST_BUFFER_SIZE as u64),
+                )
+                .unwrap_or(DIGEST_BUFFER_SIZE);
+                let mut buffer = vec![0_u8; want];
+                self.file.read_exact(&mut buffer)?;
+                self.position += want as u64;
+                return Ok(Some(buffer));
+            }
+            if snapshot.finished {
+                let file_len = self.file.metadata()?.len();
+                if file_len != self.position {
+                    return Err(io::Error::other(format!(
+                        "capture file '{}' has {file_len} bytes but follower read {}",
+                        self.path.display(),
+                        self.position
+                    )));
+                }
+                return Ok(None);
+            }
+            let _ = self.signal.wait_for_reader_progress(snapshot.written);
+        }
+    }
+}
+
+/// Runs [`FollowingFile`] on a blocking thread and forwards its confirmed
+/// chunks to an async channel. The reader exits when the capture finishes,
+/// breaks or is cancelled, or when the receiver is dropped. `reader_running`
+/// reflects whether the blocking thread is alive (tests observe shutdown).
+pub(crate) fn spawn_following_file_stream(
+    path: PathBuf,
+    file: fs::File,
+    signal: Arc<FollowerSignal>,
+    reader_running: Arc<AtomicBool>,
+) -> (
+    tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let handle = tokio::task::spawn_blocking(move || {
+        struct RunningGuard(Arc<AtomicBool>);
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        reader_running.store(true, Ordering::SeqCst);
+        let _running = RunningGuard(reader_running);
+        let mut follower = FollowingFile::from_file(path, file, signal);
+        loop {
+            match follower.next_chunk() {
+                Ok(Some(chunk)) => {
+                    if tx.blocking_send(Ok(chunk)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.blocking_send(Ok(Vec::new()));
+                    break;
+                }
+                Err(error) => {
+                    let _ = tx.blocking_send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+    (rx, handle)
 }
 
 #[cfg(test)]
@@ -794,5 +944,110 @@ mod tests {
         let described_blocking =
             FileDigest::describe_blocking(temp.path()).expect("describe_blocking");
         assert_eq!(described_blocking, described);
+    }
+
+    #[test]
+    fn following_file_reads_only_confirmed_bytes_and_wakes_on_cancel() {
+        use std::io::Write as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("growing.commit");
+        std::fs::write(&path, b"").expect("create empty file");
+        let signal = Arc::new(FollowerSignal::new());
+        let mut follower = FollowingFile::open(&path, Arc::clone(&signal)).expect("open follower");
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open writer");
+
+        writer.write_all(b"head").expect("write first chunk");
+        signal.reserve_write(0, 4);
+        signal.confirm_write(0, 4);
+        assert_eq!(
+            follower.next_chunk().expect("first chunk").expect("some"),
+            b"head"
+        );
+
+        // The writer has not confirmed more bytes: the follower blocks until
+        // it is cancelled, without the writer ever waiting on it.
+        let waiter = std::thread::spawn(move || follower.next_chunk());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!waiter.is_finished(), "follower must wait for confirmation");
+        signal.cancel_readers();
+        let error = waiter
+            .join()
+            .expect("join follower")
+            .expect_err("cancelled follower");
+        assert!(error.to_string().contains("cancelled"), "{error}");
+    }
+
+    #[test]
+    fn following_file_stops_on_broken_order_and_ends_at_confirmed_eof() {
+        use std::io::Write as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("growing.commit");
+        std::fs::write(&path, b"abcdef").expect("create file");
+        let signal = Arc::new(FollowerSignal::new());
+        let mut follower = FollowingFile::open(&path, Arc::clone(&signal)).expect("open follower");
+        signal.reserve_write(0, 6);
+        signal.confirm_write(0, 6);
+        signal.mark_finished();
+        assert_eq!(
+            follower.next_chunk().expect("chunk").expect("some"),
+            b"abcdef"
+        );
+        assert!(follower.next_chunk().expect("eof").is_none());
+
+        let broken_path = temp.path().join("broken.commit");
+        let mut writer = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&broken_path)
+            .expect("create broken");
+        writer.write_all(b"tail").expect("write tail");
+        let broken_signal = Arc::new(FollowerSignal::new());
+        let mut broken =
+            FollowingFile::open(&broken_path, Arc::clone(&broken_signal)).expect("open broken");
+        broken_signal.reserve_write(4, 4);
+        broken_signal.confirm_write(4, 4);
+        let error = broken
+            .next_chunk()
+            .expect_err("out-of-order write must fail following");
+        assert!(
+            error.to_string().contains("not written in order"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn following_stream_stops_its_reader_thread_when_cancelled() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("growing.commit");
+        std::fs::write(&path, b"").expect("create empty file");
+        let signal = Arc::new(FollowerSignal::new());
+        let file = fs::File::open(&path).expect("open file");
+        let reader_running = Arc::new(AtomicBool::new(false));
+        let (mut chunks, join) = spawn_following_file_stream(
+            path,
+            file,
+            Arc::clone(&signal),
+            Arc::clone(&reader_running),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !reader_running.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(reader_running.load(Ordering::SeqCst));
+        signal.cancel_readers();
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), chunks.recv())
+            .await
+            .expect("reader must wake on cancellation")
+            .expect("reader message");
+        assert!(message.is_err(), "cancelled reader must report an error");
+        tokio::time::timeout(std::time::Duration::from_secs(5), join)
+            .await
+            .expect("reader thread must exit")
+            .expect("join reader");
+        assert!(!reader_running.load(Ordering::SeqCst));
     }
 }
