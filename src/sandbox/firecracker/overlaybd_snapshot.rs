@@ -36,6 +36,8 @@ use crate::overlaybd::{
 };
 use crate::sandbox::ublk::{UblkDevice, UblkDeviceManager};
 use crate::sandbox::SandboxCaptureError;
+use crate::snapshot::early_upload::{start_memory_layer_upload, EarlyUploadGuard};
+use crate::snapshot::SnapshotCaptureMode;
 
 /// Base budget of runtime-owned overlaybd snapshot lowers before compaction
 /// triggers; the effective budget shrinks as the stable prefix grows. Well
@@ -2018,6 +2020,15 @@ pub(super) async fn restack_snapshot_overlaybd_device(
     live_snapshot.finish_staging(staged_snapshot)
 }
 
+/// Stages the rootfs (`snapshot.commit`) from the live runtime.
+///
+/// Unlike the memory layer, the rootfs file is the live upper the ublk daemon
+/// seals and renames (`ImageFile::create_snapshot_and_restack`), written over
+/// the VM lifetime in log-structured or sparse layout rather than by a single
+/// in-order capture writer; when the chain is compacted, `merge_files_ro`
+/// emits chunks concurrently out of file-offset order. There is no confirmed
+/// sequential prefix to follow, so the disk layer keeps the upload-after-capture
+/// path.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn restack_snapshot_overlaybd_rootfs(
     ublk_device: &UblkDevice,
@@ -2055,6 +2066,7 @@ pub(crate) const MEMORY_SNAPSHOT_DIRTY_RANGE_READ_FAILED: &str =
 /// pages. Bounded labels: no sandbox id.
 const MEMORY_SNAPSHOT_SKIPPED_BYTES: &str = "agentenv_memory_snapshot_skipped_bytes";
 
+#[allow(clippy::too_many_arguments)]
 async fn publish_memory_overlaybd_layer(
     src_layers: &[Arc<dyn VirtualFile>],
     mappings: &[SegmentMapping],
@@ -2063,15 +2075,29 @@ async fn publish_memory_overlaybd_layer(
     mode: OverlaybdCompactOutput,
     concurrency: usize,
     drop_page_cache: bool,
-) -> Result<(CompactStats, crate::digest::PendingDigest)> {
+    capture_mode: &SnapshotCaptureMode,
+) -> Result<(
+    CompactStats,
+    crate::digest::PendingDigest,
+    Option<EarlyUploadGuard>,
+)> {
     let lower_tmp = output_path.with_extension("commit.tmp");
-    let build_result = async {
+    let early_upload = async {
         let output_file: Arc<dyn VirtualFile> = Arc::new(
             LocalFile::new(&lower_tmp)
                 .with_context(|| format!("create temp lower failed: {}", lower_tmp.display()))?,
         );
         let (commit_args, digest_writer) =
             create_digesting_commit_args(output_file, &lower_tmp, mode, concurrency).await?;
+        let early_upload = start_memory_layer_upload(
+            capture_mode,
+            mode,
+            output_path,
+            &lower_tmp,
+            digest_writer.follower_signal(),
+            digest_writer.pending_digest(),
+        )
+        .await;
         // The pause reads dirty ranges from the live Firecracker process. A
         // guest page the host already discarded reads back as zeros, so
         // recording it as an unbacked zero segment keeps the layer content
@@ -2105,14 +2131,14 @@ async fn publish_memory_overlaybd_layer(
                 return Err(error);
             }
         }
-        Ok((stats, pending))
+        Ok((stats, pending, early_upload))
     }
     .await;
 
-    if build_result.is_err() {
+    if early_upload.is_err() {
         let _ = tokio::fs::remove_file(&lower_tmp).await;
     }
-    build_result
+    early_upload
 }
 
 /// Sync a sealed memory layer and tell the kernel its page cache can be
@@ -2226,7 +2252,13 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     output_dir: &Path,
     mode: OverlaybdCompactOutput,
     drop_page_cache: bool,
-) -> Result<(PathBuf, u64, crate::digest::PendingDigest)> {
+    capture_mode: &SnapshotCaptureMode,
+) -> Result<(
+    PathBuf,
+    u64,
+    crate::digest::PendingDigest,
+    Option<EarlyUploadGuard>,
+)> {
     tokio::fs::create_dir_all(output_dir)
         .await
         .with_context(|| format!("create mem overlaybd dir: {}", output_dir.display()))?;
@@ -2235,7 +2267,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     let (mappings, memory_size) = dirty_ranges_to_segment_mappings(dirty_ranges)?;
     let source_file: Arc<dyn VirtualFile> = Arc::new(ProcessVmReader::new(firecracker_pid));
     let src_layers = vec![source_file];
-    let (stats, descriptor) = publish_memory_overlaybd_layer(
+    let (stats, descriptor, early_upload) = publish_memory_overlaybd_layer(
         &src_layers,
         &mappings,
         memory_size,
@@ -2243,6 +2275,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
         mode,
         DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY,
         drop_page_cache,
+        capture_mode,
     )
     .await
     .context("compact dirty memory ranges as overlaybd layer")?;
@@ -2257,7 +2290,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
         "memory snapshot skipped host-discarded pages"
     );
 
-    Ok((data_path, memory_size, descriptor))
+    Ok((data_path, memory_size, descriptor, early_upload))
 }
 
 #[cfg(test)]
@@ -4143,6 +4176,7 @@ mod tests {
             OverlaybdCompactOutput::Raw,
             1,
             false,
+            &SnapshotCaptureMode::LocalOnly,
         )
         .await
         .expect_err("copy failure should be returned");
@@ -4686,7 +4720,7 @@ mod tests {
         data.extend(std::iter::repeat_n(0u8, 4096));
         let source: Arc<dyn VirtualFile> = Arc::new(PatternSource { data });
 
-        let (stats, pending) = publish_memory_overlaybd_layer(
+        let (stats, pending, _) = publish_memory_overlaybd_layer(
             &[source],
             &[SegmentMapping::new(0, 16, 0, false, 0)],
             16 * OVERLAYBD_ALIGNMENT,
@@ -4694,6 +4728,7 @@ mod tests {
             OverlaybdCompactOutput::Raw,
             1,
             false,
+            &SnapshotCaptureMode::LocalOnly,
         )
         .await
         .expect("publish memory layer");
@@ -4749,7 +4784,7 @@ mod tests {
                 workers: 1,
             },
         ] {
-            let (_stats, pending) = publish_memory_overlaybd_layer(
+            let (_stats, pending, _) = publish_memory_overlaybd_layer(
                 std::slice::from_ref(&source),
                 &[SegmentMapping::new(0, 16, 0, false, 0)],
                 16 * OVERLAYBD_ALIGNMENT,
@@ -4757,6 +4792,7 @@ mod tests {
                 mode,
                 2,
                 false,
+                &SnapshotCaptureMode::LocalOnly,
             )
             .await
             .expect("publish memory layer");
@@ -4813,7 +4849,7 @@ mod tests {
 
         crate::digest::set_test_digest_delay(std::time::Duration::from_millis(25));
         let started = std::time::Instant::now();
-        let (_stats, pending) = publish_memory_overlaybd_layer(
+        let (_stats, pending, _) = publish_memory_overlaybd_layer(
             &[source],
             &[SegmentMapping::new(0, blocks, 0, false, 0)],
             bytes,
@@ -4821,6 +4857,7 @@ mod tests {
             OverlaybdCompactOutput::Raw,
             2,
             false,
+            &SnapshotCaptureMode::LocalOnly,
         )
         .await
         .expect("publish memory layer");

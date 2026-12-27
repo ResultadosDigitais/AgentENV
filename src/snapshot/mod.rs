@@ -1,6 +1,7 @@
 pub(crate) mod artifact_cache;
 pub mod backends;
 mod catalog;
+pub(crate) mod early_upload;
 pub mod image_export;
 mod manager;
 #[doc(hidden)]
@@ -17,6 +18,7 @@ pub(crate) mod store;
 mod types;
 
 pub use catalog::{SnapshotCatalog, SnapshotListFilter};
+pub use early_upload::SnapshotCaptureMode;
 pub use manager::SnapshotManager;
 pub use publish::SnapshotPublication;
 pub use resolver::SnapshotRuntimeResolver;
