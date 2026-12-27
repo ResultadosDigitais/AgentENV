@@ -252,7 +252,10 @@ impl AcrDiskImageExporter {
                 let upload = prepare_layer_upload(
                     &local.path,
                     self.publish_compression,
-                    Some((digest.as_str(), *size)),
+                    crate::repository::LayerDigestExpectation::Known(digest::FileDigest {
+                        size: *size,
+                        sha256: digest.clone(),
+                    }),
                 )
                 .await?;
                 client
@@ -290,7 +293,10 @@ impl AcrDiskImageExporter {
                 let mut upload = prepare_layer_upload(
                     &dense_path,
                     self.publish_compression,
-                    Some((&descriptor.digest, descriptor.size)),
+                    crate::repository::LayerDigestExpectation::Known(digest::FileDigest {
+                        size: descriptor.size,
+                        sha256: descriptor.digest.clone(),
+                    }),
                 )
                 .await?;
                 upload.retain_source(dense_temp);

@@ -16,7 +16,7 @@ use crate::cfg::OverlaybdCompressionAlgorithm;
 use crate::digest::FileDigest;
 use crate::overlaybd::OverlaybdCompactOutput;
 use crate::repository::backends::PosixFsRepository;
-use crate::repository::{BlobKey, LayerRole};
+use crate::repository::{BlobKey, LayerDigestExpectation, LayerRole};
 use crate::snapshot::mock::write_mock_built_artifacts;
 use crate::snapshot::store::{store_snapshot, LayerStore};
 use crate::snapshot::{
@@ -581,7 +581,11 @@ async fn a_published_layer_the_repository_lost_is_uploaded_again() {
     let captured = tempdir.path().join("captured.commit");
     write_sealed_layer(&captured, 0x22, false).await;
     let published = compressing_store(&repository)
-        .store_layer(&captured, None, LayerRole::Memory)
+        .store_layer(
+            &captured,
+            LayerDigestExpectation::Unknown,
+            LayerRole::Memory,
+        )
         .await
         .expect("first publication");
     let stored = root.join(
@@ -595,7 +599,11 @@ async fn a_published_layer_the_repository_lost_is_uploaded_again() {
 
     let mut second = compressing_store(&repository);
     let again = second
-        .store_layer(&captured, None, LayerRole::Memory)
+        .store_layer(
+            &captured,
+            LayerDigestExpectation::Unknown,
+            LayerRole::Memory,
+        )
         .await
         .expect("second publication");
 
@@ -612,7 +620,7 @@ async fn another_file_under_a_published_path_is_compressed() {
     let layer = tempdir.path().join("layer.commit");
     write_sealed_layer(&layer, 0x33, false).await;
     let before = compressing_store(&repository)
-        .store_layer(&layer, None, LayerRole::Memory)
+        .store_layer(&layer, LayerDigestExpectation::Unknown, LayerRole::Memory)
         .await
         .expect("first publication");
     let compacted = tempdir.path().join("compacted.commit");
@@ -621,7 +629,7 @@ async fn another_file_under_a_published_path_is_compressed() {
 
     let mut second = compressing_store(&repository);
     let after = second
-        .store_layer(&layer, None, LayerRole::Memory)
+        .store_layer(&layer, LayerDigestExpectation::Unknown, LayerRole::Memory)
         .await
         .expect("second publication");
 

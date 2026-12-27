@@ -318,18 +318,42 @@ impl OssClient {
                 .ensure_fresh_operator(&self.operator_config, &self.cached_operator)
                 .await
                 .map_err(|error| RepositoryError::backend("build oss operator", error))?;
-            upload_reader_with_digest(
-                current.operator(),
-                &staging_key_for_upload,
-                reader,
-                part_size,
-                concurrency,
-            )
-            .await
-            .map_err(|error| RepositoryError::backend("upload layer staging", error))
+            match expected {
+                Some((digest, size)) => {
+                    let streamed = upload_reader_stream(
+                        current.operator(),
+                        &staging_key_for_upload,
+                        reader,
+                        part_size,
+                        concurrency,
+                    )
+                    .await
+                    .map_err(|error| RepositoryError::backend("upload layer staging", error))?;
+                    if streamed != size {
+                        return Err(RepositoryError::Backend {
+                            message: format!(
+                                "managed layer descriptor size mismatch: descriptor says {size}, upload has {streamed}"
+                            ),
+                            source: None,
+                        });
+                    }
+                    Ok(FileDigest {
+                        size,
+                        sha256: digest.to_owned(),
+                    })
+                }
+                None => upload_reader_with_digest_off_executor(
+                    current.operator(),
+                    &staging_key_for_upload,
+                    reader,
+                    part_size,
+                    concurrency,
+                )
+                .await
+                .map_err(|error| RepositoryError::backend("upload layer staging", error)),
+            }
         };
-        self.put_staged_layer(staging_key, upload, expected, artifact)
-            .await
+        self.put_staged_layer(staging_key, upload, artifact).await
     }
 
     pub(crate) async fn get_bytes(&self, key: &str) -> Result<Bytes> {
@@ -764,7 +788,7 @@ impl OssClient {
         &self,
         source: &Path,
         artifact: OssUploadArtifact,
-        expected: Option<(&str, u64)>,
+        expected: crate::repository::LayerDigestExpectation,
     ) -> RepositoryResult<(FileDigest, bool)> {
         self.put_layer_file_with(source, artifact, expected, CHUNK_SIZE, UPLOAD_CONCURRENCY)
             .await
@@ -774,7 +798,7 @@ impl OssClient {
         &self,
         source: &Path,
         artifact: OssUploadArtifact,
-        expected: Option<(&str, u64)>,
+        expected: crate::repository::LayerDigestExpectation,
         part_size: usize,
         concurrency: usize,
     ) -> RepositoryResult<(FileDigest, bool)> {
@@ -804,44 +828,128 @@ impl OssClient {
         &self,
         source: &Path,
         artifact: OssUploadArtifact,
-        expected: Option<(&str, u64)>,
+        expectation: crate::repository::LayerDigestExpectation,
         part_size: usize,
         concurrency: usize,
     ) -> RepositoryResult<(FileDigest, bool)> {
-        // A capture descriptor whose layer is already stored cancels the
-        // upload before a single byte is read.
-        if let Some((expected_digest, expected_size)) = expected {
-            if crate::digest::is_sha256_digest(expected_digest) {
-                let final_key = managed_layer_key(expected_digest);
+        // The capture descriptor already gives the file size; check it before
+        // reading a byte, and cancel when the final layer is already stored.
+        if let Some(expected_size) = expectation.expected_size() {
+            crate::repository::validate_layer_file_size(source, expected_size)?;
+        }
+        if let Some(descriptor) = expectation.known_descriptor() {
+            if crate::digest::is_sha256_digest(&descriptor.sha256) {
+                let final_key = managed_layer_key(&descriptor.sha256);
                 let exists = self.exists(&final_key).await.map_err(|error| {
                     RepositoryError::backend(format!("check managed layer '{final_key}'"), error)
                 })?;
                 if exists {
-                    return Ok((
-                        FileDigest {
-                            size: expected_size,
-                            sha256: expected_digest.to_owned(),
-                        },
-                        true,
-                    ));
+                    return Ok((descriptor.clone(), true));
                 }
             }
         }
         let token = uuid::Uuid::now_v7().to_string();
         let staging_key = staging_layer_key(&token);
-        let upload = self.upload_source_to_staging(source, &staging_key, part_size, concurrency);
-        self.put_staged_layer(staging_key.clone(), upload, expected, artifact)
-            .await
+        match expectation {
+            crate::repository::LayerDigestExpectation::Known(descriptor) => {
+                let upload = self.upload_source_to_staging_stream(
+                    source,
+                    &staging_key,
+                    Some(descriptor.size),
+                    part_size,
+                    concurrency,
+                );
+                let upload = async move {
+                    let _streamed = upload.await?;
+                    Ok(descriptor)
+                };
+                self.put_staged_layer(staging_key.clone(), upload, artifact)
+                    .await
+            }
+            crate::repository::LayerDigestExpectation::Pending {
+                digest,
+                size,
+                expected,
+            } => {
+                let upload = self.upload_source_to_staging_stream(
+                    source,
+                    &staging_key,
+                    size,
+                    part_size,
+                    concurrency,
+                );
+                let source_path = source.to_path_buf();
+                let upload = async move {
+                    let streamed = upload.await?;
+                    if let Some(expected_size) = size {
+                        if streamed != expected_size {
+                            return Err(RepositoryError::Backend {
+                                message: format!(
+                                    "managed layer descriptor size mismatch for '{}': descriptor says {}, upload has {}",
+                                    source_path.display(),
+                                    expected_size,
+                                    streamed
+                                ),
+                                source: None,
+                            });
+                        }
+                    }
+                    // Promotion waits for the capture digest; the bytes were
+                    // already streamed into the provisional key meanwhile.
+                    let descriptor = digest.resolve().await.map_err(|error| {
+                        RepositoryError::backend(
+                            format!("await capture digest for layer '{}'", source_path.display()),
+                            error,
+                        )
+                    })?;
+                    if let Some(expected_size) = size {
+                        if descriptor.size != expected_size {
+                            return Err(RepositoryError::Backend {
+                                message: format!(
+                                    "managed layer descriptor size mismatch for '{}': descriptor says {}, upload has {}",
+                                    source_path.display(),
+                                    expected_size,
+                                    descriptor.size
+                                ),
+                                source: None,
+                            });
+                        }
+                    }
+                    if let Some(expected) = expected {
+                        crate::repository::validate_expected_layer_descriptor(
+                            &source_path,
+                            &descriptor,
+                            &expected.sha256,
+                            expected.size,
+                        )?;
+                    }
+                    Ok(descriptor)
+                };
+                self.put_staged_layer(staging_key.clone(), upload, artifact)
+                    .await
+            }
+            crate::repository::LayerDigestExpectation::Unknown => {
+                let upload = self.upload_source_to_staging_digest(
+                    source,
+                    &staging_key,
+                    part_size,
+                    concurrency,
+                );
+                self.put_staged_layer(staging_key.clone(), upload, artifact)
+                    .await
+            }
+        }
     }
 
-    /// Streams `source` into `staging_key`, hashing as it reads.
-    async fn upload_source_to_staging(
+    /// Streams `source` into `staging_key` at network speed, without hashing.
+    async fn upload_source_to_staging_stream(
         &self,
         source: &Path,
         staging_key: &str,
+        expected_size: Option<u64>,
         part_size: usize,
         concurrency: usize,
-    ) -> RepositoryResult<FileDigest> {
+    ) -> RepositoryResult<u64> {
         let staging_key = self.full_key(staging_key);
         let source = source.to_path_buf();
         let source_for_error = source.clone();
@@ -853,8 +961,61 @@ impl OssClient {
                     OpenDalError::new(OpenDalErrorKind::Unexpected, "open oss upload source file")
                         .set_source(error)
                 })?;
-                upload_reader_with_digest(&operator, &staging_key, file, part_size, concurrency)
-                    .await
+                let streamed =
+                    upload_reader_stream(&operator, &staging_key, file, part_size, concurrency)
+                        .await?;
+                if let Some(expected_size) = expected_size {
+                    if streamed != expected_size {
+                        return Err(OpenDalError::new(
+                            OpenDalErrorKind::Unexpected,
+                            "layer upload size mismatch",
+                        )
+                        .set_source(std::io::Error::other(format!(
+                            "descriptor says {expected_size}, upload has {streamed}"
+                        ))));
+                    }
+                }
+                Ok(streamed)
+            }
+        })
+        .await
+        .map_err(|error| {
+            RepositoryError::backend(
+                format!("upload layer '{}'", source_for_error.display()),
+                error,
+            )
+        })
+    }
+
+    /// Streams `source` into `staging_key`, hashing the bytes on a blocking
+    /// thread while they are sent.
+    async fn upload_source_to_staging_digest(
+        &self,
+        source: &Path,
+        staging_key: &str,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<FileDigest> {
+        crate::digest::record_hash_computation_for(source);
+        let staging_key = self.full_key(staging_key);
+        let source = source.to_path_buf();
+        let source_for_error = source.clone();
+        self.run_with_operator(|operator| {
+            let staging_key = staging_key.clone();
+            let source = source.clone();
+            async move {
+                let file = tokio::fs::File::open(&source).await.map_err(|error| {
+                    OpenDalError::new(OpenDalErrorKind::Unexpected, "open oss upload source file")
+                        .set_source(error)
+                })?;
+                upload_reader_with_digest_off_executor(
+                    &operator,
+                    &staging_key,
+                    file,
+                    part_size,
+                    concurrency,
+                )
+                .await
             }
         })
         .await
@@ -872,7 +1033,6 @@ impl OssClient {
         &self,
         staging_key: String,
         upload: impl std::future::Future<Output = RepositoryResult<FileDigest>>,
-        expected: Option<(&str, u64)>,
         artifact: OssUploadArtifact,
     ) -> RepositoryResult<(FileDigest, bool)> {
         // The guard covers cancellation: dropping this future before the explicit
@@ -886,8 +1046,7 @@ impl OssClient {
                     "artifact" => artifact.as_str(),
                 )
                 .increment(digest.size);
-                self.promote_staged_layer(&staging_key, digest, expected)
-                    .await
+                self.promote_staged_layer(&staging_key, digest).await
             }
             Err(error) => Err(error),
         };
@@ -906,26 +1065,7 @@ impl OssClient {
         &self,
         staging_key: &str,
         digest: FileDigest,
-        expected: Option<(&str, u64)>,
     ) -> RepositoryResult<(FileDigest, bool)> {
-        if let Some((expected_digest, expected_size)) = expected {
-            if digest.size != expected_size {
-                return Err(RepositoryError::Backend {
-                    message: format!(
-                        "managed layer descriptor size mismatch: descriptor says {}, upload has {}",
-                        expected_size, digest.size
-                    ),
-                    source: None,
-                });
-            }
-            if digest.sha256 != expected_digest {
-                return Err(RepositoryError::IntegrityMismatch {
-                    artifact: format!("layer '{}'", managed_layer_key(expected_digest)),
-                    expected: format!("{expected_digest} ({expected_size} bytes)"),
-                    actual: format!("{} ({} bytes)", digest.sha256, digest.size),
-                });
-            }
-        }
         let final_key = managed_layer_key(&digest.sha256);
         let exists = self.exists(&final_key).await.map_err(|error| {
             RepositoryError::backend(format!("check managed layer '{final_key}'"), error)
@@ -1213,17 +1353,15 @@ fn managed_layer_key(digest: &str) -> String {
     format!("{}/{}", BlobKey::LAYERS_DIR, digest)
 }
 
-/// Streams `reader` into `key`, computing the SHA-256 while the bytes are sent.
-///
-/// The writer accepts data as it is read, so parts reach the store before the
-/// digest is known; only `close` makes the object visible whole.
-async fn upload_reader_with_digest<R>(
+/// Streams `reader` into `key` at network speed, counting bytes without
+/// computing a digest.
+async fn upload_reader_stream<R>(
     operator: &Operator,
     key: &str,
     mut reader: R,
     part_size: usize,
     concurrency: usize,
-) -> opendal::Result<FileDigest>
+) -> opendal::Result<u64>
 where
     R: AsyncRead + Unpin,
 {
@@ -1232,7 +1370,61 @@ where
         .chunk(part_size)
         .concurrent(concurrency)
         .await?;
-    let mut digest = SequentialSha256::new();
+    let mut buffer = vec![0u8; DIGEST_BUFFER_SIZE];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buffer).await.map_err(|error| {
+            OpenDalError::new(OpenDalErrorKind::Unexpected, "read oss upload source file")
+                .set_source(error)
+        })?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        writer
+            .write(Bytes::copy_from_slice(&buffer[..read]))
+            .await?;
+    }
+    writer.close().await?;
+    Ok(total)
+}
+
+/// Streams `reader` into `key`, computing the SHA-256 on a blocking thread
+/// while the bytes are sent. The hashing never runs on the async executor and
+/// overlaps the network upload instead of serializing with it.
+async fn upload_reader_with_digest_off_executor<R>(
+    operator: &Operator,
+    key: &str,
+    mut reader: R,
+    part_size: usize,
+    concurrency: usize,
+) -> opendal::Result<FileDigest>
+where
+    R: AsyncRead + Unpin + Send,
+{
+    let (hash_tx, mut hash_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let hash_task = tokio::task::spawn_blocking(move || -> opendal::Result<FileDigest> {
+        let mut digest = SequentialSha256::new();
+        while let Some(chunk) = hash_rx.blocking_recv() {
+            if !digest.update(&chunk) {
+                return Err(OpenDalError::new(
+                    OpenDalErrorKind::Unexpected,
+                    "layer upload digest became invalid",
+                ));
+            }
+        }
+        digest.finish_descriptor().ok_or_else(|| {
+            OpenDalError::new(
+                OpenDalErrorKind::Unexpected,
+                "layer upload digest became invalid",
+            )
+        })
+    });
+    let mut writer = operator
+        .writer_with(key)
+        .chunk(part_size)
+        .concurrent(concurrency)
+        .await?;
     let mut buffer = vec![0u8; DIGEST_BUFFER_SIZE];
     loop {
         let read = reader.read(&mut buffer).await.map_err(|error| {
@@ -1242,16 +1434,24 @@ where
         if read == 0 {
             break;
         }
-        digest.update(&buffer[..read]);
-        writer.write(buffer[..read].to_vec()).await?;
+        let chunk = Bytes::copy_from_slice(&buffer[..read]);
+        hash_tx.send(chunk.clone()).await.map_err(|_| {
+            OpenDalError::new(
+                OpenDalErrorKind::Unexpected,
+                "layer upload digest task stopped",
+            )
+        })?;
+        writer.write(chunk).await?;
     }
+    drop(hash_tx);
     writer.close().await?;
-    digest.finish_descriptor().ok_or_else(|| {
+    hash_task.await.map_err(|error| {
         OpenDalError::new(
             OpenDalErrorKind::Unexpected,
-            "layer upload digest became invalid",
+            "join layer upload digest task",
         )
-    })
+        .set_source(error)
+    })?
 }
 
 /// Copies one object by streaming it through this process, for stores without

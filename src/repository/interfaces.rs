@@ -7,7 +7,7 @@ use tempfile::NamedTempFile;
 use super::errors::{RepositoryError, RepositoryResult};
 use super::{BlobKey, DocumentCollection, DocumentKey};
 use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
-use crate::digest::FileDigest;
+use crate::digest::{FileDigest, PendingDigest};
 use crate::types::SnapshotId;
 
 /// How snapshots and volumes are published into one repository.
@@ -88,6 +88,46 @@ pub struct ManagedLayerObject {
     pub last_modified: Option<SystemTime>,
 }
 
+/// What the caller already knows about a layer file's digest before upload.
+///
+/// `Known` and `Pending` carry a descriptor produced by the capture side; the
+/// upload trusts it and does not hash the bytes again. `Unknown` makes the
+/// upload compute the digest while the bytes are sent, off the async executor.
+#[derive(Clone, Debug)]
+pub enum LayerDigestExpectation {
+    /// No descriptor known yet.
+    Unknown,
+    /// The exact capture-side descriptor of the bytes to upload.
+    Known(FileDigest),
+    /// A capture digest still being computed on a blocking thread. `size` is
+    /// the cheap file-size check known before the digest; `expected` is an
+    /// optional descriptor to validate the resolved digest against.
+    Pending {
+        digest: PendingDigest,
+        size: Option<u64>,
+        expected: Option<FileDigest>,
+    },
+}
+
+impl LayerDigestExpectation {
+    /// The descriptor when it was already known before upload.
+    pub fn known_descriptor(&self) -> Option<&FileDigest> {
+        match self {
+            Self::Known(descriptor) => Some(descriptor),
+            Self::Unknown | Self::Pending { .. } => None,
+        }
+    }
+
+    /// The file size expected before any byte is read, when known.
+    pub fn expected_size(&self) -> Option<u64> {
+        match self {
+            Self::Known(descriptor) => Some(descriptor.size),
+            Self::Pending { size, .. } => *size,
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// The result of storing one local layer file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredLayerFile {
@@ -166,6 +206,31 @@ fn unsupported<T>(feature: &str) -> RepositoryResult<T> {
     })
 }
 
+/// Rejects a source file whose length disagrees with the descriptor before any
+/// byte is read.
+pub(crate) fn validate_layer_file_size(source: &Path, expected_size: u64) -> RepositoryResult<()> {
+    let actual_size = std::fs::metadata(source)
+        .map_err(|error| {
+            RepositoryError::backend(
+                format!("read managed layer metadata '{}'", source.display()),
+                error,
+            )
+        })?
+        .len();
+    if actual_size != expected_size {
+        return Err(RepositoryError::Backend {
+            message: format!(
+                "managed layer descriptor size mismatch for '{}': descriptor says {}, file has {}",
+                source.display(),
+                expected_size,
+                actual_size
+            ),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
 /// Rejects a stored digest that disagrees with the capture-side descriptor.
 pub(crate) fn validate_expected_layer_descriptor(
     source: &Path,
@@ -229,26 +294,86 @@ pub trait Repository: Send + Sync {
 
     /// Stores one local layer file under its managed-layer key.
     ///
-    /// `expected` is the capture-side descriptor of `source` when the caller
-    /// already knows it. A layer whose digest already exists is reused without
-    /// writing it again. The default computes the file digest with
-    /// [`FileDigest::describe`] and then stores it with [`Self::put_blob`];
-    /// backends whose store can hash while streaming override it.
+    /// `expected` says whether the capture already produced the descriptor.
+    /// A layer whose digest already exists is reused without writing it again.
+    /// The default checks the file size for known/pending descriptors, hashes
+    /// an unknown file on a blocking thread with [`FileDigest::describe_blocking`],
+    /// and stores the file with [`Self::put_blob`]; backends whose store can
+    /// stream to object storage override it.
     async fn put_layer_file(
         &self,
         role: LayerRole,
         source: &Path,
-        expected: Option<(&str, u64)>,
+        expected: LayerDigestExpectation,
     ) -> RepositoryResult<StoredLayerFile> {
-        let digest = FileDigest::describe(source).await.map_err(|error| {
-            RepositoryError::backend(
-                format!("describe managed layer '{}'", source.display()),
-                error,
-            )
-        })?;
-        if let Some((expected_digest, expected_size)) = expected {
-            validate_expected_layer_descriptor(source, &digest, expected_digest, expected_size)?;
-        }
+        let digest = match expected {
+            LayerDigestExpectation::Unknown => {
+                let source_for_hash = source.to_path_buf();
+                tokio::task::spawn_blocking(move || FileDigest::describe_blocking(&source_for_hash))
+                    .await
+                    .map_err(|error| {
+                        RepositoryError::backend("join managed layer digest task", error)
+                    })?
+                    .map_err(|error| {
+                        RepositoryError::backend(
+                            format!("describe managed layer '{}'", source.display()),
+                            error,
+                        )
+                    })?
+            }
+            LayerDigestExpectation::Known(descriptor) => {
+                validate_layer_file_size(source, descriptor.size)?;
+                // Non-streaming backends keep the capture descriptor as the
+                // integrity proof: verify the file bytes against it before
+                // storing, with the hashing off the async executor.
+                let source_for_hash = source.to_path_buf();
+                let actual = tokio::task::spawn_blocking(move || {
+                    FileDigest::describe_blocking(&source_for_hash)
+                })
+                .await
+                .map_err(|error| RepositoryError::backend("join managed layer digest task", error))?
+                .map_err(|error| {
+                    RepositoryError::backend(
+                        format!("describe managed layer '{}'", source.display()),
+                        error,
+                    )
+                })?;
+                validate_expected_layer_descriptor(
+                    source,
+                    &actual,
+                    &descriptor.sha256,
+                    descriptor.size,
+                )?;
+                actual
+            }
+            LayerDigestExpectation::Pending {
+                digest,
+                size,
+                expected,
+            } => {
+                if let Some(expected_size) = size {
+                    validate_layer_file_size(source, expected_size)?;
+                }
+                let descriptor = digest.resolve().await.map_err(|error| {
+                    RepositoryError::backend(
+                        format!(
+                            "await capture digest for managed layer '{}'",
+                            source.display()
+                        ),
+                        error,
+                    )
+                })?;
+                if let Some(expected) = expected {
+                    validate_expected_layer_descriptor(
+                        source,
+                        &descriptor,
+                        &expected.sha256,
+                        expected.size,
+                    )?;
+                }
+                descriptor
+            }
+        };
         let key = BlobKey::Layer {
             digest: digest.sha256.clone(),
             role,

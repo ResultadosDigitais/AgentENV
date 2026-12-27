@@ -19,7 +19,7 @@ use tracing::debug;
 
 use crate::digest::FileDigest;
 use crate::overlaybd::{compact_layers, OverlaybdCompactOutput};
-use crate::repository::{RepositoryError, RepositoryResult};
+use crate::repository::{LayerDigestExpectation, RepositoryError, RepositoryResult};
 
 /// A local layer file prepared for upload, plus the content descriptor of
 /// exactly the bytes that will be uploaded when it is already known.
@@ -29,8 +29,7 @@ use crate::repository::{RepositoryError, RepositoryResult};
 #[derive(Debug)]
 pub(crate) struct PreparedLayerUpload {
     path: PathBuf,
-    digest: Option<String>,
-    size: Option<u64>,
+    expectation: LayerDigestExpectation,
     _temp: Option<NamedTempFile>,
 }
 
@@ -45,7 +44,9 @@ impl PreparedLayerUpload {
     /// upload. A raw layer without a capture descriptor has no descriptor yet;
     /// the repository computes it while uploading.
     pub(crate) fn digest(&self) -> Option<&str> {
-        self.digest.as_deref()
+        self.expectation
+            .known_descriptor()
+            .map(|descriptor| descriptor.sha256.as_str())
     }
 
     /// Keep a dense-export temporary file alive when preparation passed it
@@ -58,25 +59,23 @@ impl PreparedLayerUpload {
 
     /// Byte size of the file at [`Self::path`], when its descriptor is known.
     pub(crate) fn size(&self) -> Option<u64> {
-        self.size
+        self.expectation.known_descriptor().map(|d| d.size)
     }
 
     /// The descriptor of the bytes to upload, when known before upload.
     pub(crate) fn descriptor(&self) -> Option<FileDigest> {
-        match (self.digest.as_ref(), self.size) {
-            (Some(sha256), Some(size)) => Some(FileDigest {
-                size,
-                sha256: sha256.clone(),
-            }),
-            _ => None,
-        }
+        self.expectation.known_descriptor().cloned()
+    }
+
+    /// What the repository should expect of the uploaded bytes.
+    pub(crate) fn expectation(&self) -> LayerDigestExpectation {
+        self.expectation.clone()
     }
 
     /// Records the descriptor the repository returned after storing the file,
     /// so post-commit publication can reference the exact bytes.
     pub(crate) fn set_descriptor(&mut self, descriptor: FileDigest) {
-        self.digest = Some(descriptor.sha256);
-        self.size = Some(descriptor.size);
+        self.expectation = LayerDigestExpectation::Known(descriptor);
     }
 }
 
@@ -95,7 +94,7 @@ impl PreparedLayerUpload {
 pub(crate) async fn prepare_layer_upload(
     source: &Path,
     mode: OverlaybdCompactOutput,
-    trusted: Option<(&str, u64)>,
+    trusted: LayerDigestExpectation,
 ) -> RepositoryResult<PreparedLayerUpload> {
     prepare_layer_upload_with(source, mode, trusted, || {
         NamedTempFile::new().map_err(|e| {
@@ -116,7 +115,7 @@ pub(crate) async fn prepare_layer_upload(
 pub(crate) async fn prepare_layer_upload_with(
     source: &Path,
     mode: OverlaybdCompactOutput,
-    trusted: Option<(&str, u64)>,
+    trusted: LayerDigestExpectation,
     staging: impl FnOnce() -> RepositoryResult<NamedTempFile>,
 ) -> RepositoryResult<PreparedLayerUpload> {
     if matches!(mode, OverlaybdCompactOutput::Raw) {
@@ -177,8 +176,7 @@ pub(crate) async fn prepare_layer_upload_with(
         })?;
     Ok(PreparedLayerUpload {
         path: recontainerized_path,
-        digest: Some(descriptor.sha256),
-        size: Some(descriptor.size),
+        expectation: LayerDigestExpectation::Known(descriptor),
         _temp: Some(temp),
     })
 }
@@ -188,16 +186,11 @@ pub(crate) async fn prepare_layer_upload_with(
 /// computes it while uploading instead of reading the file twice.
 async fn passthrough(
     source: &Path,
-    trusted: Option<(&str, u64)>,
+    trusted: LayerDigestExpectation,
 ) -> RepositoryResult<PreparedLayerUpload> {
-    let (digest, size) = match trusted {
-        Some((digest, size)) => (Some(digest.to_string()), Some(size)),
-        None => (None, None),
-    };
     Ok(PreparedLayerUpload {
         path: source.to_path_buf(),
-        digest,
-        size,
+        expectation: trusted,
         _temp: None,
     })
 }
@@ -297,9 +290,13 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let source = create_sealed_layer(temp.path(), "raw", false).await;
 
-        let prepared = prepare_layer_upload(&source, OverlaybdCompactOutput::Raw, None)
-            .await
-            .expect("prepare upload");
+        let prepared = prepare_layer_upload(
+            &source,
+            OverlaybdCompactOutput::Raw,
+            LayerDigestExpectation::Unknown,
+        )
+        .await
+        .expect("prepare upload");
 
         assert_eq!(prepared.path(), source);
         // Raw passthrough without a capture descriptor leaves the digest to
@@ -314,9 +311,13 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let absent = temp.path().join("absent.commit");
 
-        let prepared = prepare_layer_upload(&absent, OverlaybdCompactOutput::Raw, None)
-            .await
-            .expect("raw passthrough must not hash or open the file");
+        let prepared = prepare_layer_upload(
+            &absent,
+            OverlaybdCompactOutput::Raw,
+            LayerDigestExpectation::Unknown,
+        )
+        .await
+        .expect("raw passthrough must not hash or open the file");
         assert_eq!(prepared.path(), absent);
         assert_eq!(prepared.digest(), None);
         assert_eq!(prepared.size(), None);
@@ -327,7 +328,7 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let source = create_sealed_layer(temp.path(), "raw", false).await;
 
-        let prepared = prepare_layer_upload(&source, zfile_mode(), None)
+        let prepared = prepare_layer_upload(&source, zfile_mode(), LayerDigestExpectation::Unknown)
             .await
             .expect("prepare upload");
 
@@ -351,7 +352,7 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let source = create_sealed_layer(temp.path(), "zfile", true).await;
 
-        let prepared = prepare_layer_upload(&source, zfile_mode(), None)
+        let prepared = prepare_layer_upload(&source, zfile_mode(), LayerDigestExpectation::Unknown)
             .await
             .expect("prepare upload");
 
@@ -365,10 +366,13 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let raw = create_sealed_layer(temp.path(), "raw", false).await;
         let raw_size = std::fs::metadata(&raw).expect("raw metadata").len();
-        let trusted = ("sha256:declared", raw_size);
+        let trusted = LayerDigestExpectation::Known(FileDigest {
+            size: raw_size,
+            sha256: "sha256:declared".to_string(),
+        });
 
         // Disabled: the trusted descriptor is kept as-is.
-        let prepared = prepare_layer_upload(&raw, OverlaybdCompactOutput::Raw, Some(trusted))
+        let prepared = prepare_layer_upload(&raw, OverlaybdCompactOutput::Raw, trusted.clone())
             .await
             .expect("prepare disabled");
         assert_eq!(prepared.path(), raw);
@@ -377,7 +381,7 @@ mod tests {
 
         // Enabled on a raw layer: the descriptor was computed over raw bytes,
         // so the recontainerized zfile must be re-hashed.
-        let prepared = prepare_layer_upload(&raw, zfile_mode(), Some(trusted))
+        let prepared = prepare_layer_upload(&raw, zfile_mode(), trusted.clone())
             .await
             .expect("prepare enabled");
         assert_ne!(prepared.path(), raw);
@@ -391,10 +395,16 @@ mod tests {
         // so the trusted descriptor still describes the physical bytes.
         let zfile = create_sealed_layer(temp.path(), "zfile", true).await;
         let zfile_size = std::fs::metadata(&zfile).expect("zfile metadata").len();
-        let prepared =
-            prepare_layer_upload(&zfile, zfile_mode(), Some(("sha256:declared", zfile_size)))
-                .await
-                .expect("prepare zfile input");
+        let prepared = prepare_layer_upload(
+            &zfile,
+            zfile_mode(),
+            LayerDigestExpectation::Known(FileDigest {
+                size: zfile_size,
+                sha256: "sha256:declared".to_string(),
+            }),
+        )
+        .await
+        .expect("prepare zfile input");
         assert_eq!(prepared.path(), zfile);
         assert_eq!(prepared.digest(), Some("sha256:declared"));
         assert_eq!(prepared.size(), Some(zfile_size));
@@ -405,7 +415,7 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let source = create_sealed_layer(temp.path(), "raw", false).await;
 
-        let prepared = prepare_layer_upload(&source, zfile_mode(), None)
+        let prepared = prepare_layer_upload(&source, zfile_mode(), LayerDigestExpectation::Unknown)
             .await
             .expect("prepare upload");
         let path = prepared.path().to_path_buf();
@@ -422,9 +432,10 @@ mod tests {
             let source = NamedTempFile::new().expect("temporary source");
             std::fs::copy(&raw, source.path()).expect("copy source");
             let source_path = source.path().to_path_buf();
-            let mut prepared = prepare_layer_upload(source.path(), mode, None)
-                .await
-                .expect("prepare upload");
+            let mut prepared =
+                prepare_layer_upload(source.path(), mode, LayerDigestExpectation::Unknown)
+                    .await
+                    .expect("prepare upload");
             let upload_path = prepared.path().to_path_buf();
             prepared.retain_source(source);
 
@@ -450,7 +461,7 @@ mod tests {
         let bogus = temp.path().join("snapshot.commit");
         std::fs::write(&bogus, b"not-an-overlaybd-layer").expect("write bogus layer");
 
-        prepare_layer_upload(&bogus, zfile_mode(), None)
+        prepare_layer_upload(&bogus, zfile_mode(), LayerDigestExpectation::Unknown)
             .await
             .expect_err("corrupt layer must fail the publish");
     }

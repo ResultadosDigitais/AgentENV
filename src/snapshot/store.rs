@@ -20,7 +20,8 @@ use crate::cfg::SnapshotImageStoragePolicy;
 use crate::overlaybd::OverlaybdCompactOutput;
 use crate::repository::backends::common::write_dense_overlaybd_layer_to_file;
 use crate::repository::{
-    BlobBody, BlobKey, LayerRole, Repository, RepositoryError, RepositoryResult, SnapshotFile,
+    BlobBody, BlobKey, LayerDigestExpectation, LayerRole, Repository, RepositoryError,
+    RepositoryResult, SnapshotFile,
 };
 use crate::snapshot::SandboxSnapshotManifest;
 
@@ -357,8 +358,15 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
             if !layer.file.is_empty() {
                 let layer_path = Path::new(&layer.file);
                 let managed = if !layer.digest.is_empty() && layer.size > 0 {
-                    self.store_layer(layer_path, Some((&layer.digest, layer.size)), role)
-                        .await?
+                    self.store_layer(
+                        layer_path,
+                        LayerDigestExpectation::Known(crate::digest::FileDigest {
+                            size: layer.size,
+                            sha256: layer.digest.clone(),
+                        }),
+                        role,
+                    )
+                    .await?
                 } else if allow_descriptorless
                     || crate::image::local_layer::rootfs_layer_is_runtime_generated_delta(
                         layer_path,
@@ -403,14 +411,18 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
     }
 
     /// Stores every local memory lower. Remote lowers must already be layers
-    /// of this repository.
+    /// of this repository. A pending capture digest lets the upload start
+    /// before the digest is ready; the local config is completed with the
+    /// resolved descriptor before this returns.
     async fn store_memory_layers(
         &mut self,
         image_config_path: &Path,
     ) -> RepositoryResult<Vec<ManagedLayer>> {
-        let image_config = load_image_config(image_config_path, "mem image config")?;
-        let mut layers = Vec::with_capacity(image_config.lowers.len());
-        for (index, layer) in image_config.lowers.into_iter().enumerate() {
+        let mut image_config = load_image_config(image_config_path, "mem image config")?;
+        let lowers = image_config.lowers.clone();
+        let mut layers = Vec::with_capacity(lowers.len());
+        let mut config_changed = false;
+        for (index, layer) in lowers.into_iter().enumerate() {
             if layer.file.is_empty() {
                 let repo_blob_url = layer
                     .effective_repo_blob_url(&image_config.repo_blob_url)
@@ -432,13 +444,95 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                     }
                 }
             }
-            let layer_path = Path::new(&layer.file);
-            let descriptor = (!layer.digest.is_empty() && layer.size > 0)
-                .then_some((&*layer.digest, layer.size));
-            layers.push(
-                self.store_layer(layer_path, descriptor, LayerRole::Memory)
-                    .await?,
-            );
+            let layer_path_buf = std::path::PathBuf::from(&layer.file);
+            let layer_path = layer_path_buf.as_path();
+            let known =
+                (!layer.digest.is_empty() && layer.size > 0).then(|| crate::digest::FileDigest {
+                    size: layer.size,
+                    sha256: layer.digest.clone(),
+                });
+            let pending_marker = layer.digest.is_empty() && layer.size > 0;
+            let mut pending_guard = None;
+            let expectation = if let Some(descriptor) = known {
+                LayerDigestExpectation::Known(descriptor)
+            } else if pending_marker {
+                match crate::snapshot::pending_capture::take_pending_capture_digest(layer_path) {
+                    Some(digest) => {
+                        pending_guard =
+                            Some(crate::digest::PendingDigestGuard::new(digest.clone()));
+                        LayerDigestExpectation::Pending {
+                            digest,
+                            size: Some(layer.size),
+                            expected: None,
+                        }
+                    }
+                    None => LayerDigestExpectation::Unknown,
+                }
+            } else {
+                LayerDigestExpectation::Unknown
+            };
+            let stored_layer = self
+                .store_layer(layer_path, expectation, LayerRole::Memory)
+                .await?;
+            if pending_marker {
+                let raw_descriptor = match pending_guard {
+                    Some(guard) => {
+                        let descriptor = guard.pending().resolve().await.map_err(|error| {
+                            RepositoryError::backend(
+                                format!(
+                                    "await capture digest for memory layer '{}'",
+                                    layer_path.display()
+                                ),
+                                error,
+                            )
+                        })?;
+                        drop(guard.disarm());
+                        descriptor
+                    }
+                    None => {
+                        if matches!(self.compression, OverlaybdCompactOutput::Raw) {
+                            crate::digest::FileDigest {
+                                size: stored_layer.size,
+                                sha256: stored_layer.digest.clone(),
+                            }
+                        } else {
+                            let path_for_hash = layer_path_buf.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::digest::FileDigest::describe_blocking(&path_for_hash)
+                            })
+                            .await
+                            .map_err(|error| {
+                                RepositoryError::backend("join memory layer digest task", error)
+                            })?
+                            .map_err(|error| {
+                                RepositoryError::backend(
+                                    format!("describe memory layer '{}'", layer_path.display()),
+                                    error,
+                                )
+                            })?
+                        }
+                    }
+                };
+                image_config.lowers[index].digest = raw_descriptor.sha256;
+                image_config.lowers[index].size = raw_descriptor.size;
+                config_changed = true;
+            }
+            layers.push(stored_layer);
+        }
+        if config_changed {
+            crate::snapshot::pending_capture::write_mem_image_config(
+                image_config_path,
+                &image_config,
+            )
+            .map_err(|error| {
+                RepositoryError::backend(
+                    format!(
+                        "write completed mem image config '{}'",
+                        image_config_path.display()
+                    ),
+                    error,
+                )
+            })?;
         }
         Ok(layers)
     }
@@ -450,7 +544,9 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
     ) -> RepositoryResult<ManagedLayer> {
         let canonical = canonicalize(source)?;
         if !dense_export::should_dense_export_layer(&canonical) {
-            return self.store_layer(&canonical, None, role).await;
+            return self
+                .store_layer(&canonical, LayerDigestExpectation::Unknown, role)
+                .await;
         }
         let file = layer_file_id(&canonical, LayerExport::Dense)?;
         if let Some(layer) = self.reuse_published(&file, role).await? {
@@ -472,7 +568,10 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         let mut upload = prepare_layer_upload_with(
             dense_temp.path(),
             self.compression,
-            Some((&descriptor.digest, descriptor.size)),
+            LayerDigestExpectation::Known(crate::digest::FileDigest {
+                size: descriptor.size,
+                sha256: descriptor.digest.clone(),
+            }),
             || self.repository.staging_file(),
         )
         .await?;
@@ -483,52 +582,37 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         Ok(layer)
     }
 
-    /// Stores one local layer. A `descriptor` from the capture side is
-    /// trusted after a cheap size check; otherwise the file is hashed.
+    /// Stores one local layer. A capture-side descriptor (known or pending) is
+    /// trusted after a cheap size check and the upload does not hash the file
+    /// again; without a descriptor the repository hashes while uploading.
     async fn store_layer(
         &mut self,
         source: &Path,
-        descriptor: Option<(&str, u64)>,
+        expectation: LayerDigestExpectation,
         role: LayerRole,
     ) -> RepositoryResult<ManagedLayer> {
         let canonical = canonicalize(source)?;
-        if let Some((digest, size)) = descriptor {
-            let source_size = std::fs::metadata(&canonical)
-                .map_err(|error| {
-                    RepositoryError::backend(
-                        format!("read managed layer metadata '{}'", canonical.display()),
-                        error,
-                    )
-                })?
-                .len();
-            if source_size != size {
-                return Err(RepositoryError::Backend {
-                    message: format!(
-                        "managed layer descriptor size mismatch for '{}': descriptor says {}, file has {}",
-                        canonical.display(),
-                        size,
-                        source_size
-                    ),
-                    source: None,
-                });
-            }
+        if let Some(expected_size) = expectation.expected_size() {
+            crate::repository::validate_layer_file_size(&canonical, expected_size)?;
+        }
+        if let Some(descriptor) = expectation.known_descriptor() {
             // Only in raw mode does the stored bytes' digest equal the capture
             // descriptor: with publish compression the prepared digest differs,
             // so a raw-digest hit must never be read as "already stored". The
             // compressed duplicate is caught after preparation instead.
             if matches!(self.compression, OverlaybdCompactOutput::Raw)
-                && self.layer_is_present(digest, role).await?
+                && self.layer_is_present(&descriptor.sha256, role).await?
             {
                 self.layers_reused += 1;
-                self.reused_digests.push(digest.to_string());
+                self.reused_digests.push(descriptor.sha256.clone());
                 debug!(
-                    digest = %digest,
+                    digest = %descriptor.sha256,
                     role = ?role,
                     "reusing managed layer already stored in the repository"
                 );
                 return Ok(ManagedLayer {
-                    digest: digest.to_string(),
-                    size,
+                    digest: descriptor.sha256.clone(),
+                    size: descriptor.size,
                     uuid: None,
                 });
             }
@@ -539,7 +623,7 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         }
         // Recontainerizing changes the bytes, so `prepare_layer_upload_with`
         // re-hashes its output instead of trusting the descriptor.
-        let upload = prepare_layer_upload_with(&canonical, self.compression, descriptor, || {
+        let upload = prepare_layer_upload_with(&canonical, self.compression, expectation, || {
             self.repository.staging_file()
         })
         .await?;
@@ -611,12 +695,10 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                 });
             }
         }
-        let expected_ref = expected
-            .as_ref()
-            .map(|descriptor| (descriptor.sha256.as_str(), descriptor.size));
+        let expectation = upload.expectation();
         let stored = self
             .repository
-            .put_layer_file(role, upload.path(), expected_ref)
+            .put_layer_file(role, upload.path(), expectation)
             .await?;
         if let Some(descriptor) = expected.as_ref() {
             crate::repository::validate_expected_layer_descriptor(
@@ -1018,7 +1100,7 @@ mod concurrency_tests {
             &self,
             role: LayerRole,
             source: &Path,
-            expected: Option<(&str, u64)>,
+            expected: LayerDigestExpectation,
         ) -> RepositoryResult<crate::repository::StoredLayerFile> {
             self.roles_started.lock().unwrap().push(role);
             if self.fail_memory && role == LayerRole::Rootfs {

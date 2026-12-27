@@ -18,10 +18,11 @@ use super::client::{DocumentLocking, OssClient, OssUploadArtifact};
 use super::fake_gcs::FakeGcs;
 use super::repository::OssRepository;
 use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
-use crate::digest::sha256_digest;
+use crate::digest::{sha256_digest, FileDigest};
 use crate::repository::interfaces::Repository;
 use crate::repository::{
-    BlobBody, BlobKey, DocumentChange, DocumentKey, DocumentUpdate, LayerRole, RepositoryError,
+    BlobBody, BlobKey, DocumentChange, DocumentKey, DocumentUpdate, LayerDigestExpectation,
+    LayerRole, RepositoryError,
 };
 
 const BUCKET: &str = "snapshots";
@@ -622,7 +623,7 @@ async fn put_layer_file_proves_integrity_reuses_existing_and_cleans_staging() {
     let expected_digest = sha256_digest(&data);
 
     let stored = repository
-        .put_layer_file(LayerRole::Memory, &source, None)
+        .put_layer_file(LayerRole::Memory, &source, LayerDigestExpectation::Unknown)
         .await
         .expect("store layer");
     assert!(!stored.reused);
@@ -642,7 +643,10 @@ async fn put_layer_file_proves_integrity_reuses_existing_and_cleans_staging() {
         .put_layer_file(
             LayerRole::Memory,
             &source,
-            Some((expected_digest.as_str(), data.len() as u64)),
+            LayerDigestExpectation::Known(FileDigest {
+                size: data.len() as u64,
+                sha256: expected_digest.clone(),
+            }),
         )
         .await
         .expect("reuse layer");
@@ -652,11 +656,23 @@ async fn put_layer_file_proves_integrity_reuses_existing_and_cleans_staging() {
     assert_eq!(fake.requests_matching("copyTo"), copies_before);
 
     // A diverging digest fails with IntegrityMismatch and leaves nothing.
+    let (pending, control) = crate::digest::manual_pending_digest();
+    control.complete(FileDigest {
+        size: data.len() as u64,
+        sha256: expected_digest.clone(),
+    });
     let diverging = repository
         .put_layer_file(
             LayerRole::Memory,
             &source,
-            Some((sha256_digest(b"other").as_str(), data.len() as u64)),
+            LayerDigestExpectation::Pending {
+                digest: pending,
+                size: Some(data.len() as u64),
+                expected: Some(FileDigest {
+                    size: data.len() as u64,
+                    sha256: sha256_digest(b"other"),
+                }),
+            },
         )
         .await
         .expect_err("a diverging digest must fail");
@@ -679,7 +695,7 @@ async fn put_layer_file_proves_integrity_reuses_existing_and_cleans_staging() {
     // object is detected after the digest is known and the staging is dropped.
     let copies_before_unknown = fake.requests_matching("copyTo");
     let discovered = repository
-        .put_layer_file(LayerRole::Memory, &source, None)
+        .put_layer_file(LayerRole::Memory, &source, LayerDigestExpectation::Unknown)
         .await
         .expect("discover existing layer");
     assert!(discovered.reused);
@@ -689,6 +705,175 @@ async fn put_layer_file_proves_integrity_reuses_existing_and_cleans_staging() {
         .object_names()
         .iter()
         .all(|name| !name.contains("staging-layers/")));
+}
+
+#[tokio::test]
+async fn known_capture_descriptor_uploads_without_computing_a_digest() {
+    let fake = FakeGcs::start().await;
+    let repository = repository(&fake, "p");
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("memory-layer");
+    let data: Vec<u8> = (0..(192 * 1024)).map(|index| (index % 239) as u8).collect();
+    std::fs::write(&source, &data).unwrap();
+    let descriptor = FileDigest {
+        size: data.len() as u64,
+        sha256: sha256_digest(&data),
+    };
+    crate::digest::reset_hash_computations_for(&source);
+
+    let stored = repository
+        .put_layer_file(
+            LayerRole::Memory,
+            &source,
+            LayerDigestExpectation::Known(descriptor.clone()),
+        )
+        .await
+        .expect("known descriptor upload");
+    assert_eq!(stored.digest, descriptor);
+    assert_eq!(
+        crate::digest::hash_computations_for(&source),
+        0,
+        "a capture descriptor must not trigger another digest computation"
+    );
+}
+
+#[tokio::test]
+async fn memory_upload_starts_before_the_capture_digest_finishes() {
+    let fake = FakeGcs::start().await;
+    let repository = repository(&fake, "p");
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("memory-layer");
+    let data: Vec<u8> = (0..(256 * 1024)).map(|index| (index % 241) as u8).collect();
+    std::fs::write(&source, &data).unwrap();
+    let descriptor = FileDigest {
+        size: data.len() as u64,
+        sha256: sha256_digest(&data),
+    };
+    crate::digest::reset_hash_computations_for(&source);
+    let (pending, control) = crate::digest::manual_pending_digest();
+    let source_for_task = source.clone();
+    let size = data.len() as u64;
+    let upload = tokio::spawn(async move {
+        repository
+            .put_layer_file(
+                LayerRole::Memory,
+                &source_for_task,
+                LayerDigestExpectation::Pending {
+                    digest: pending,
+                    size: Some(size),
+                    expected: None,
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(
+                !upload.is_finished(),
+                "upload must wait for the capture digest only at promotion"
+            );
+            let names = fake.object_names();
+            if names.iter().any(|name| name.contains("staging-layers/")) {
+                assert!(
+                    names.iter().all(|name| !name.contains("managed-layers/")),
+                    "the final key must not exist before the digest resolves: {names:?}"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("staging upload must start before the digest finishes");
+    assert_eq!(fake.requests_matching("copyTo"), 0);
+
+    control.complete(descriptor.clone());
+    let stored = upload
+        .await
+        .expect("join upload task")
+        .expect("staged memory upload");
+    assert_eq!(stored.digest, descriptor);
+    assert!(!stored.reused);
+    assert_eq!(
+        crate::digest::hash_computations_for(&source),
+        0,
+        "the pending capture digest is trusted without recomputing it during upload"
+    );
+    assert_eq!(
+        fake.object(&gcs_object_key(&format!(
+            "p/managed-layers/{}",
+            descriptor.sha256
+        )))
+        .expect("final managed layer"),
+        data
+    );
+    assert!(fake
+        .object_names()
+        .iter()
+        .all(|name| !name.contains("staging-layers/")));
+}
+
+#[tokio::test]
+async fn cancelling_a_staged_memory_upload_deletes_the_provisional_key() {
+    let fake = FakeGcs::start().await;
+    let repository = repository(&fake, "p");
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("memory-layer");
+    let data: Vec<u8> = (0..(128 * 1024)).map(|index| (index % 227) as u8).collect();
+    std::fs::write(&source, &data).unwrap();
+    let (pending, control) = crate::digest::manual_pending_digest();
+    let source_for_task = source.clone();
+    let size = data.len() as u64;
+    let upload = tokio::spawn(async move {
+        repository
+            .put_layer_file(
+                LayerRole::Memory,
+                &source_for_task,
+                LayerDigestExpectation::Pending {
+                    digest: pending,
+                    size: Some(size),
+                    expected: None,
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if fake
+                .object_names()
+                .iter()
+                .any(|name| name.contains("staging-layers/"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("staging upload must start before cancellation");
+
+    upload.abort();
+    let _ = upload.await;
+    control.cancel();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if fake
+                .object_names()
+                .iter()
+                .all(|name| !name.contains("staging-layers/"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cancellation must remove the provisional object");
+    assert!(fake
+        .object_names()
+        .iter()
+        .all(|name| !name.contains("managed-layers/")));
 }
 
 #[tokio::test]
@@ -803,7 +988,7 @@ async fn a_failed_native_copy_falls_back_to_streaming_the_staged_object() {
 
     fake.set_fail_copy(true);
     let stored = repository
-        .put_layer_file(LayerRole::Rootfs, &source, None)
+        .put_layer_file(LayerRole::Rootfs, &source, LayerDigestExpectation::Unknown)
         .await
         .expect("streaming copy fallback must promote the layer");
     assert!(!stored.reused);
@@ -841,7 +1026,10 @@ async fn a_staged_upload_with_wrong_expected_size_leaves_no_final_object() {
         .put_layer_file(
             LayerRole::Memory,
             &source,
-            Some((digest.as_str(), data.len() as u64 + 1)),
+            LayerDigestExpectation::Known(FileDigest {
+                size: data.len() as u64 + 1,
+                sha256: digest.clone(),
+            }),
         )
         .await
         .expect_err("a size mismatch must fail");

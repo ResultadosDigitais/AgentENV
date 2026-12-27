@@ -187,7 +187,7 @@ impl Repository for OssRepository {
         &self,
         role: LayerRole,
         source: &Path,
-        expected: Option<(&str, u64)>,
+        expected: crate::repository::LayerDigestExpectation,
     ) -> RepositoryResult<StoredLayerFile> {
         let (digest, reused) = self
             .client
