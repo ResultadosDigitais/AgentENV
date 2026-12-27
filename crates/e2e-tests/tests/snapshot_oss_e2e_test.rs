@@ -1050,7 +1050,7 @@ async fn snapshot_oss_staging_sweep_collects_only_old_provisional_uploads() -> R
     repository
         .put_managed_layer_object("staging-layers/old-upload", b"old")
         .await?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     repository
         .put_managed_layer_object("staging-layers/recent-upload", b"recent")
         .await?;
@@ -1058,7 +1058,7 @@ async fn snapshot_oss_staging_sweep_collects_only_old_provisional_uploads() -> R
 
     let request = ManagedLayerCollectRequest {
         mode: ManagedLayerCollectMode::Report,
-        grace: Duration::from_secs(1),
+        grace: Duration::from_secs(2),
         report_token: None,
     };
     collect_managed_layers(repository.as_ref(), &NoLiveSandboxesUnderTest, &request)
