@@ -29,10 +29,11 @@ use uuid::Uuid;
 
 use super::process_vm_reader::ProcessVmReader;
 use crate::cfg::ConfigManager;
+use crate::digest::FileDigest;
 use crate::overlaybd::{
-    compact_layers, compactable_allocated_bytes, compaction_transient_bytes, create_commit_args,
-    DeferredCompactionDescriptor, DeferredCompactionGate, DeferredCompactionState,
-    OverlaybdCompactOutput,
+    compact_layers, compactable_allocated_bytes, compaction_transient_bytes,
+    create_digesting_commit_args, DeferredCompactionDescriptor, DeferredCompactionGate,
+    DeferredCompactionState, OverlaybdCompactOutput,
 };
 use crate::sandbox::ublk::{UblkDevice, UblkDeviceManager};
 use crate::sandbox::SandboxCaptureError;
@@ -1863,9 +1864,11 @@ async fn capture_live_overlaybd_snapshot(
     Ok(LiveOverlaybdSnapshotState::Restacked(snapshot_layer_path))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn build_mem_snapshot_image_config(
     resume_mem_image_config_path: Option<&Path>,
     new_layer_path: &Path,
+    new_layer_descriptor: Option<&overlaybd::LayerDescriptor>,
     output_dir: &Path,
     memory_output: OverlaybdCompactOutput,
     limits: ChainLimits,
@@ -1874,7 +1877,7 @@ pub(super) async fn build_mem_snapshot_image_config(
 ) -> Result<(ImageConfig, Option<DeferredCompactionDescriptor>)> {
     let inherited_image_config =
         load_existing_image_config(resume_mem_image_config_path, "memory snapshot")?;
-    let new_layer = local_layer_config(new_layer_path);
+    let new_layer = local_layer_config_with_descriptor(new_layer_path, new_layer_descriptor);
     let rewritten = rewrite_lowers_with_runtime_roots(
         inherited_image_config.lowers,
         output_dir,
@@ -2061,14 +2064,15 @@ async fn publish_memory_overlaybd_layer(
     mode: OverlaybdCompactOutput,
     concurrency: usize,
     drop_page_cache: bool,
-) -> Result<CompactStats> {
+) -> Result<(CompactStats, FileDigest)> {
     let lower_tmp = output_path.with_extension("commit.tmp");
     let build_result = async {
         let output_file: Arc<dyn VirtualFile> = Arc::new(
             LocalFile::new(&lower_tmp)
                 .with_context(|| format!("create temp lower failed: {}", lower_tmp.display()))?,
         );
-        let commit_args = create_commit_args(output_file, mode, concurrency).await?;
+        let (commit_args, digest_writer) =
+            create_digesting_commit_args(output_file, mode, concurrency).await?;
         // The pause reads dirty ranges from the live Firecracker process. A
         // guest page the host already discarded reads back as zeros, so
         // recording it as an unbacked zero segment keeps the layer content
@@ -2098,7 +2102,30 @@ async fn publish_memory_overlaybd_layer(
         if drop_page_cache {
             drop_page_cache_after_write(output_path).await?;
         }
-        Ok(stats)
+        let descriptor = match digest_writer.take_descriptor() {
+            Some(descriptor) => {
+                let file_size = tokio::fs::metadata(output_path)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "read sealed memory layer metadata '{}'",
+                            output_path.display()
+                        )
+                    })?
+                    .len();
+                if descriptor.size == file_size {
+                    descriptor
+                } else {
+                    FileDigest::describe(output_path).await.with_context(|| {
+                        format!("describe sealed memory layer '{}'", output_path.display())
+                    })?
+                }
+            }
+            None => FileDigest::describe(output_path).await.with_context(|| {
+                format!("describe sealed memory layer '{}'", output_path.display())
+            })?,
+        };
+        Ok((stats, descriptor))
     }
     .await;
 
@@ -2219,7 +2246,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     output_dir: &Path,
     mode: OverlaybdCompactOutput,
     drop_page_cache: bool,
-) -> Result<(PathBuf, u64)> {
+) -> Result<(PathBuf, u64, FileDigest)> {
     tokio::fs::create_dir_all(output_dir)
         .await
         .with_context(|| format!("create mem overlaybd dir: {}", output_dir.display()))?;
@@ -2228,7 +2255,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     let (mappings, memory_size) = dirty_ranges_to_segment_mappings(dirty_ranges)?;
     let source_file: Arc<dyn VirtualFile> = Arc::new(ProcessVmReader::new(firecracker_pid));
     let src_layers = vec![source_file];
-    let stats = publish_memory_overlaybd_layer(
+    let (stats, descriptor) = publish_memory_overlaybd_layer(
         &src_layers,
         &mappings,
         memory_size,
@@ -2248,7 +2275,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
         "memory snapshot skipped host-discarded pages"
     );
 
-    Ok((data_path, memory_size))
+    Ok((data_path, memory_size, descriptor))
 }
 
 #[cfg(test)]
@@ -4016,9 +4043,14 @@ mod tests {
         let new_layer = temp.path().join("mem_overlaybd").join("overlaybd.commit");
         std::fs::create_dir_all(new_layer.parent().unwrap()).expect("create mem layer dir");
         std::fs::write(&new_layer, b"memory delta").expect("write mem layer");
+        let descriptor = overlaybd::LayerDescriptor {
+            digest: crate::digest::sha256_digest(b"memory delta"),
+            size: 12,
+        };
         let (image_config, deferred) = build_mem_snapshot_image_config(
             Some(&parent_config_path),
             &new_layer,
+            Some(&descriptor),
             temp.path(),
             OverlaybdCompactOutput::Raw,
             ChainLimits::disabled(),
@@ -4043,9 +4075,15 @@ mod tests {
             .all(|lower| lower.file.is_empty()));
         let latest = image_config.lowers.last().expect("latest mem lower");
         assert_eq!(PathBuf::from(&latest.file), new_layer);
-        assert!(latest.digest.is_empty());
-        assert_eq!(latest.size, 0);
+        assert_eq!(latest.digest, descriptor.digest);
+        assert_eq!(latest.size, descriptor.size);
         assert!(image_config.download_override.is_none());
+        // The serialized `mem_image.json` carries the same descriptor.
+        let serialized = serde_json::to_value(&image_config).expect("serialize mem image config");
+        let lowers = serialized["lowers"].as_array().expect("lowers array");
+        let last = lowers.last().expect("newest lower");
+        assert_eq!(last["digest"], descriptor.digest);
+        assert_eq!(last["size"], descriptor.size);
     }
 
     struct PatternSource {
@@ -4664,7 +4702,7 @@ mod tests {
         data.extend(std::iter::repeat_n(0u8, 4096));
         let source: Arc<dyn VirtualFile> = Arc::new(PatternSource { data });
 
-        let stats = publish_memory_overlaybd_layer(
+        let (stats, descriptor) = publish_memory_overlaybd_layer(
             &[source],
             &[SegmentMapping::new(0, 16, 0, false, 0)],
             16 * OVERLAYBD_ALIGNMENT,
@@ -4676,6 +4714,12 @@ mod tests {
         .await
         .expect("publish memory layer");
 
+        assert_eq!(
+            descriptor,
+            FileDigest::describe(&output)
+                .await
+                .expect("describe output")
+        );
         assert_eq!(stats.skipped_bytes, 4096);
         assert_eq!(stats.written_bytes, 4096);
 
@@ -4703,6 +4747,71 @@ mod tests {
                 .any(|m| m.zeroed),
             "the published memory layer must carry a zeroed segment"
         );
+    }
+
+    #[tokio::test]
+    async fn capture_digest_matches_described_layer_and_fills_the_new_mem_lower() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = temp.path().join("mem_overlaybd").join("overlaybd.commit");
+        std::fs::create_dir_all(output.parent().expect("parent")).expect("create dir");
+        let data: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        let source: Arc<dyn VirtualFile> = Arc::new(PatternSource { data });
+
+        for mode in [
+            OverlaybdCompactOutput::Raw,
+            OverlaybdCompactOutput::ZFile {
+                algorithm: crate::cfg::OverlaybdCompressionAlgorithm::Lz4,
+                workers: 1,
+            },
+        ] {
+            let (_stats, descriptor) = publish_memory_overlaybd_layer(
+                std::slice::from_ref(&source),
+                &[SegmentMapping::new(0, 16, 0, false, 0)],
+                16 * OVERLAYBD_ALIGNMENT,
+                &output,
+                mode,
+                2,
+                false,
+            )
+            .await
+            .expect("publish memory layer");
+
+            let described = FileDigest::describe(&output)
+                .await
+                .expect("describe generated file");
+            assert_eq!(
+                descriptor, described,
+                "the capture descriptor must describe the generated layer ({mode:?})"
+            );
+
+            let layer_descriptor = overlaybd::LayerDescriptor {
+                digest: descriptor.sha256.clone(),
+                size: descriptor.size,
+            };
+            let (image_config, _deferred) = build_mem_snapshot_image_config(
+                None,
+                &output,
+                Some(&layer_descriptor),
+                temp.path(),
+                mode,
+                ChainLimits::disabled(),
+                &[],
+                false,
+            )
+            .await
+            .expect("build memory image config");
+            let latest = image_config.lowers.last().expect("new memory lower");
+            assert_eq!(latest.digest, descriptor.sha256);
+            assert_eq!(latest.size, descriptor.size);
+            let serialized = serde_json::to_value(&image_config).expect("serialize mem config");
+            let json_lower = serialized["lowers"]
+                .as_array()
+                .expect("lowers array")
+                .last()
+                .expect("newest lower");
+            assert_eq!(json_lower["digest"], descriptor.sha256);
+            assert_eq!(json_lower["size"], descriptor.size);
+        }
     }
 
     #[tokio::test]

@@ -1284,7 +1284,7 @@ impl FirecrackerSandbox {
         let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
         // Local layers are always captured raw; when enabled, compression
         // happens once at publish time under `[snapshot.publish_compression]`.
-        let (mem_layer_path, mem_virtual_size) = self
+        let (mem_layer_path, mem_virtual_size, mem_layer_digest) = self
             .snapshot_memory_to_overlaybd(&vm_state_path, snapshot_dir, OverlaybdCompactOutput::Raw)
             .await?;
 
@@ -1297,9 +1297,14 @@ impl FirecrackerSandbox {
             }
             LaunchMode::Fresh(_) => None,
         };
+        let mem_layer_descriptor = overlaybd::LayerDescriptor {
+            digest: mem_layer_digest.sha256,
+            size: mem_layer_digest.size,
+        };
         let (mem_image_config, deferred_mem_compaction) = build_mem_snapshot_image_config(
             resume_mem_image_config_path,
             &mem_layer_path,
+            Some(&mem_layer_descriptor),
             snapshot_dir,
             OverlaybdCompactOutput::Raw,
             ChainLimits {
@@ -1445,7 +1450,7 @@ impl FirecrackerSandbox {
         vm_state_path: &Path,
         snapshot_dir: &Path,
         memory_output: OverlaybdCompactOutput,
-    ) -> Result<(PathBuf, u64)> {
+    ) -> Result<(PathBuf, u64, crate::digest::FileDigest)> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
         self.fc_instance
