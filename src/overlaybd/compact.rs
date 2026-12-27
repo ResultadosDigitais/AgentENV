@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use overlaybd::backend::local::LocalFile;
@@ -14,7 +15,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::cfg::{OverlaybdCompressionAlgorithm, SnapshotPublishCompressionConfig};
-use crate::digest::{FileDigest, SequentialSha256};
+use crate::digest::{spawn_file_follower, FollowerSignal, PendingDigest};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OverlaybdCompactOutput {
@@ -134,38 +135,76 @@ pub(crate) async fn create_commit_args(
 
 /// A [`CompactWriter`] that hashes every byte written in file-offset order.
 ///
-/// The memory capture writes its layer strictly in increasing offsets, so the
-/// digest can be produced while the file is written instead of reading the
-/// finished file back. A writer that writes out of order (a compressed output,
-/// for example) leaves the collector invalid; [`Self::descriptor`] then reports
-/// `None` and the caller falls back to hashing the finished file.
+/// The hash runs on its own blocking thread, following the bytes the writer
+/// already confirmed, so a slow digest never slows the capture. The writer
+/// only records progress and ordering; the follower reads the output file as
+/// it grows. Out-of-order writes invalidate the incremental digest and the
+/// follower falls back to hashing the finished file from its open descriptor.
 pub(crate) struct DigestingCompactWriter {
     inner: Arc<dyn CompactWriter>,
-    digest: Mutex<SequentialSha256>,
+    signal: Arc<FollowerSignal>,
+    pending: PendingDigest,
+    taken: AtomicBool,
+    _join: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl DigestingCompactWriter {
-    fn new(inner: Arc<dyn CompactWriter>) -> Self {
-        Self {
-            inner,
-            digest: Mutex::new(SequentialSha256::new()),
+    fn new(
+        inner: Arc<dyn CompactWriter>,
+        output_path: &Path,
+        mode: OverlaybdCompactOutput,
+    ) -> Result<Self> {
+        let signal = Arc::new(FollowerSignal::new());
+        // A compressed output's physical offsets do not follow the logical
+        // write offsets, so its incremental digest is unusable; the follower
+        // falls back to hashing the finished file after capture ends.
+        if !matches!(mode, OverlaybdCompactOutput::Raw) {
+            signal.fail_write();
         }
+        // Open the descriptor before the follower thread runs: the capture
+        // renames the temp file into place while the digest may still be
+        // following the same inode.
+        let follower_file = std::fs::File::open(output_path)
+            .with_context(|| format!("open digest follower file {}", output_path.display()))?;
+        let (pending, join) = spawn_file_follower(
+            output_path.to_path_buf(),
+            follower_file,
+            Arc::clone(&signal),
+        );
+        Ok(Self {
+            inner,
+            signal,
+            pending,
+            taken: AtomicBool::new(false),
+            _join: Mutex::new(Some(join)),
+        })
     }
 
-    /// The digest of the bytes written so far, when every write was contiguous.
-    /// Consumes the collector because `ring` finishes its context once.
-    pub(crate) fn take_descriptor(&self) -> Option<FileDigest> {
-        self.digest
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish_descriptor()
+    /// The pending digest of the bytes written so far. Marks the capture as
+    /// finished so the follower can close out the digest; the caller awaits the
+    /// returned handle later.
+    pub(crate) fn take_descriptor(&self) -> PendingDigest {
+        self.taken.store(true, Ordering::SeqCst);
+        self.signal.mark_finished();
+        self.pending.clone()
     }
 
-    fn absorb(&self, offset: u64, data: &[u8]) {
-        self.digest
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .update_at(offset, data);
+    #[cfg(test)]
+    fn pending_for_test(&self) -> PendingDigest {
+        self.pending.clone()
+    }
+
+    fn begin_write(&self, offset: u64, len: usize) {
+        self.signal.reserve_write(offset, len as u64);
+    }
+}
+
+impl Drop for DigestingCompactWriter {
+    fn drop(&mut self) {
+        if !self.taken.load(Ordering::SeqCst) {
+            self.signal.cancel();
+            self.pending.cancel();
+        }
     }
 }
 
@@ -186,16 +225,36 @@ impl CompactWriter for DigestingCompactWriter {
     async fn write(&self, buf: Box<dyn CompactBuffer>, offset: u64, len: usize) -> Result<()> {
         {
             let data = buf.as_ref().as_ref();
-            if len <= data.len() {
-                self.absorb(offset, &data[..len]);
+            if len > data.len() {
+                self.signal.fail_write();
+            } else {
+                self.begin_write(offset, len);
             }
         }
-        self.inner.write(buf, offset, len).await
+        match self.inner.write(buf, offset, len).await {
+            Ok(()) => {
+                self.signal.confirm_write(offset, len as u64);
+                Ok(())
+            }
+            Err(error) => {
+                self.signal.fail_write();
+                Err(error)
+            }
+        }
     }
 
     async fn write_all_at(&self, data: &[u8], offset: u64) -> Result<()> {
-        self.absorb(offset, data);
-        self.inner.write_all_at(data, offset).await
+        self.begin_write(offset, data.len());
+        match self.inner.write_all_at(data, offset).await {
+            Ok(()) => {
+                self.signal.confirm_write(offset, data.len() as u64);
+                Ok(())
+            }
+            Err(error) => {
+                self.signal.fail_write();
+                Err(error)
+            }
+        }
     }
 
     async fn finalize(&self) -> Result<()> {
@@ -203,17 +262,16 @@ impl CompactWriter for DigestingCompactWriter {
     }
 }
 
-/// Build commit arguments whose writer also computes the output's SHA-256.
-///
-/// Returns the writer alongside the arguments so the caller can read the
-/// digest once `compact_to_with_options` finished.
+/// Build commit arguments whose writer also computes the output's SHA-256 on a
+/// blocking follower thread. The returned handle resolves to the digest later.
 pub(crate) async fn create_digesting_commit_args(
     output: Arc<dyn VirtualFile>,
+    output_path: &Path,
     mode: OverlaybdCompactOutput,
     concurrency: usize,
 ) -> Result<(CommitArgs, Arc<DigestingCompactWriter>)> {
     let inner = build_compact_writer(output, mode).await?;
-    let digesting = Arc::new(DigestingCompactWriter::new(inner));
+    let digesting = Arc::new(DigestingCompactWriter::new(inner, output_path, mode)?);
     let mut args = CommitArgs::from_writer(digesting.clone());
     args.concurrency = concurrency;
     Ok((args, digesting))
@@ -485,71 +543,87 @@ mod tests {
 
     #[test]
     fn digesting_compact_writer_hashes_ordered_writes_and_rejects_gaps() {
-        use std::sync::Mutex;
-
-        struct RecordingWriter {
-            buffer_size: usize,
-            ordered: Mutex<Vec<(u64, Vec<u8>)>>,
-        }
-
-        #[async_trait::async_trait]
-        impl CompactWriter for RecordingWriter {
-            async fn alloc_buffer(&self) -> Result<Box<dyn CompactBuffer>> {
-                Ok(Box::new(vec![0u8; self.buffer_size]))
-            }
-            fn buffer_size(&self) -> usize {
-                self.buffer_size
-            }
-            async fn write(
-                &self,
-                buf: Box<dyn CompactBuffer>,
-                offset: u64,
-                len: usize,
-            ) -> Result<()> {
-                let bytes: &[u8] = buf.as_ref().as_ref();
-                self.ordered
-                    .lock()
-                    .unwrap()
-                    .push((offset, bytes[..len].to_vec()));
-                Ok(())
-            }
-            async fn write_all_at(&self, data: &[u8], offset: u64) -> Result<()> {
-                self.ordered.lock().unwrap().push((offset, data.to_vec()));
-                Ok(())
-            }
-        }
+        use crate::digest::FileDigest;
 
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         rt.block_on(async {
-            let writer = Arc::new(RecordingWriter {
-                buffer_size: 8,
-                ordered: Mutex::new(Vec::new()),
-            });
-            let digesting = DigestingCompactWriter::new(writer);
+            let temp = tempfile::tempdir().expect("tempdir");
+            let path = temp.path().join("ordered.commit");
+            let output: Arc<dyn VirtualFile> =
+                Arc::new(LocalFile::new(&path).expect("create layer"));
+            let writer = Arc::new(VirtualFileWriter::new(output));
+            let digesting = DigestingCompactWriter::new(writer, &path, OverlaybdCompactOutput::Raw)
+                .expect("digest writer");
             digesting.write_all_at(b"head", 0).await.expect("header");
             let mut buf = digesting.alloc_buffer().await.expect("buffer");
             buf.as_mut().as_mut()[..4].copy_from_slice(b"body");
             digesting.write(buf, 4, 4).await.expect("body");
 
+            let descriptor = digesting
+                .take_descriptor()
+                .resolve()
+                .await
+                .expect("ordered digest");
             assert_eq!(
-                digesting.take_descriptor().expect("ordered digest"),
+                descriptor,
                 FileDigest {
                     size: 8,
                     sha256: crate::digest::sha256_digest(b"headbody"),
                 }
             );
 
-            let writer = Arc::new(RecordingWriter {
-                buffer_size: 8,
-                ordered: Mutex::new(Vec::new()),
-            });
-            let digesting = DigestingCompactWriter::new(writer);
-            digesting
-                .write_all_at(b"tail", 4)
+            let gap_path = temp.path().join("gap.commit");
+            let gap_output: Arc<dyn VirtualFile> =
+                Arc::new(LocalFile::new(&gap_path).expect("create gap layer"));
+            let gap_writer = Arc::new(VirtualFileWriter::new(gap_output));
+            let gap =
+                DigestingCompactWriter::new(gap_writer, &gap_path, OverlaybdCompactOutput::Raw)
+                    .expect("gap writer");
+            gap.write_all_at(b"tail", 4).await.expect("out of order");
+            let fallback = gap
+                .take_descriptor()
+                .resolve()
                 .await
-                .expect("out of order");
-            assert!(digesting.take_descriptor().is_none());
+                .expect("fallback describe digest");
+            assert_eq!(
+                fallback,
+                FileDigest::describe(&gap_path)
+                    .await
+                    .expect("describe gap file")
+            );
+            assert_ne!(
+                fallback.sha256,
+                crate::digest::sha256_digest(b"tail"),
+                "an out-of-order incremental digest must fall back to hashing the file"
+            );
         });
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unfinished_digesting_writer_stops_the_follower_thread() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("cancelled.commit");
+        let output: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&path).expect("create layer"));
+        let writer = Arc::new(VirtualFileWriter::new(output));
+        let digesting = DigestingCompactWriter::new(writer, &path, OverlaybdCompactOutput::Raw)
+            .expect("digest writer");
+        digesting
+            .write_all_at(b"partial", 0)
+            .await
+            .expect("partial write");
+        let pending = digesting.pending_for_test();
+        drop(digesting);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pending.worker_running() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !pending.worker_running(),
+            "dropping the capture writer must stop the digest follower thread"
+        );
+        let error = pending.resolve().await.expect_err("cancelled digest");
+        assert!(error.to_string().contains("cancelled"), "{error}");
     }
 
     #[test]

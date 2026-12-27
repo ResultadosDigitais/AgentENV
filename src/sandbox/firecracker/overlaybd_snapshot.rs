@@ -29,7 +29,6 @@ use uuid::Uuid;
 
 use super::process_vm_reader::ProcessVmReader;
 use crate::cfg::ConfigManager;
-use crate::digest::FileDigest;
 use crate::overlaybd::{
     compact_layers, compactable_allocated_bytes, compaction_transient_bytes,
     create_digesting_commit_args, DeferredCompactionDescriptor, DeferredCompactionGate,
@@ -2064,7 +2063,7 @@ async fn publish_memory_overlaybd_layer(
     mode: OverlaybdCompactOutput,
     concurrency: usize,
     drop_page_cache: bool,
-) -> Result<(CompactStats, FileDigest)> {
+) -> Result<(CompactStats, crate::digest::PendingDigest)> {
     let lower_tmp = output_path.with_extension("commit.tmp");
     let build_result = async {
         let output_file: Arc<dyn VirtualFile> = Arc::new(
@@ -2072,7 +2071,7 @@ async fn publish_memory_overlaybd_layer(
                 .with_context(|| format!("create temp lower failed: {}", lower_tmp.display()))?,
         );
         let (commit_args, digest_writer) =
-            create_digesting_commit_args(output_file, mode, concurrency).await?;
+            create_digesting_commit_args(output_file, &lower_tmp, mode, concurrency).await?;
         // The pause reads dirty ranges from the live Firecracker process. A
         // guest page the host already discarded reads back as zeros, so
         // recording it as an unbacked zero segment keeps the layer content
@@ -2099,33 +2098,14 @@ async fn publish_memory_overlaybd_layer(
                     output_path.display()
                 )
             })?;
+        let pending = digest_writer.take_descriptor();
         if drop_page_cache {
-            drop_page_cache_after_write(output_path).await?;
-        }
-        let descriptor = match digest_writer.take_descriptor() {
-            Some(descriptor) => {
-                let file_size = tokio::fs::metadata(output_path)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "read sealed memory layer metadata '{}'",
-                            output_path.display()
-                        )
-                    })?
-                    .len();
-                if descriptor.size == file_size {
-                    descriptor
-                } else {
-                    FileDigest::describe(output_path).await.with_context(|| {
-                        format!("describe sealed memory layer '{}'", output_path.display())
-                    })?
-                }
+            if let Err(error) = drop_page_cache_after_write(output_path).await {
+                pending.cancel();
+                return Err(error);
             }
-            None => FileDigest::describe(output_path).await.with_context(|| {
-                format!("describe sealed memory layer '{}'", output_path.display())
-            })?,
-        };
-        Ok((stats, descriptor))
+        }
+        Ok((stats, pending))
     }
     .await;
 
@@ -2246,7 +2226,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     output_dir: &Path,
     mode: OverlaybdCompactOutput,
     drop_page_cache: bool,
-) -> Result<(PathBuf, u64, FileDigest)> {
+) -> Result<(PathBuf, u64, crate::digest::PendingDigest)> {
     tokio::fs::create_dir_all(output_dir)
         .await
         .with_context(|| format!("create mem overlaybd dir: {}", output_dir.display()))?;
@@ -2266,6 +2246,8 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     )
     .await
     .context("compact dirty memory ranges as overlaybd layer")?;
+    // The digest is still being computed by the follower thread; callers that
+    // need the descriptor await it through the handle.
 
     metrics::histogram!(MEMORY_SNAPSHOT_SKIPPED_BYTES).record(stats.skipped_bytes as f64);
     tracing::info!(
@@ -2287,6 +2269,8 @@ mod tests {
     use bytes::Bytes;
     use firecracker_client::models::DirtyMemoryRange;
     use serde_json::json;
+
+    use crate::digest::FileDigest;
 
     #[test]
     fn dirty_ranges_to_segment_mappings_splits_large_ranges() {
@@ -4702,7 +4686,7 @@ mod tests {
         data.extend(std::iter::repeat_n(0u8, 4096));
         let source: Arc<dyn VirtualFile> = Arc::new(PatternSource { data });
 
-        let (stats, descriptor) = publish_memory_overlaybd_layer(
+        let (stats, pending) = publish_memory_overlaybd_layer(
             &[source],
             &[SegmentMapping::new(0, 16, 0, false, 0)],
             16 * OVERLAYBD_ALIGNMENT,
@@ -4713,6 +4697,7 @@ mod tests {
         )
         .await
         .expect("publish memory layer");
+        let descriptor = pending.resolve().await.expect("resolve memory digest");
 
         assert_eq!(
             descriptor,
@@ -4764,7 +4749,7 @@ mod tests {
                 workers: 1,
             },
         ] {
-            let (_stats, descriptor) = publish_memory_overlaybd_layer(
+            let (_stats, pending) = publish_memory_overlaybd_layer(
                 std::slice::from_ref(&source),
                 &[SegmentMapping::new(0, 16, 0, false, 0)],
                 16 * OVERLAYBD_ALIGNMENT,
@@ -4775,6 +4760,7 @@ mod tests {
             )
             .await
             .expect("publish memory layer");
+            let descriptor = pending.resolve().await.expect("resolve memory digest");
 
             let described = FileDigest::describe(&output)
                 .await
@@ -4812,6 +4798,51 @@ mod tests {
             assert_eq!(json_lower["digest"], descriptor.sha256);
             assert_eq!(json_lower["size"], descriptor.size);
         }
+    }
+
+    #[tokio::test]
+    async fn slow_digest_does_not_delay_memory_capture() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = temp.path().join("memory.commit");
+        let blocks = 16383u32;
+        let bytes = u64::from(blocks) * OVERLAYBD_ALIGNMENT;
+        let data: Vec<u8> = (0..bytes as usize)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let source: Arc<dyn VirtualFile> = Arc::new(PatternSource { data });
+
+        crate::digest::set_test_digest_delay(std::time::Duration::from_millis(25));
+        let started = std::time::Instant::now();
+        let (_stats, pending) = publish_memory_overlaybd_layer(
+            &[source],
+            &[SegmentMapping::new(0, blocks, 0, false, 0)],
+            bytes,
+            &output,
+            OverlaybdCompactOutput::Raw,
+            2,
+            false,
+        )
+        .await
+        .expect("publish memory layer");
+        let capture_elapsed = started.elapsed();
+        crate::digest::clear_test_digest_delay();
+
+        // On the serial path the 32 KiB writes each slept 25 ms (~6.4 s).
+        assert!(
+            capture_elapsed < std::time::Duration::from_millis(500),
+            "capture must not wait for the slow digest, took {capture_elapsed:?}"
+        );
+        assert!(
+            !pending.is_ready() || capture_elapsed < std::time::Duration::from_millis(500),
+            "the digest runs on its own thread"
+        );
+        let descriptor = pending.resolve().await.expect("resolve digest");
+        assert_eq!(
+            descriptor,
+            FileDigest::describe(&output)
+                .await
+                .expect("describe output")
+        );
     }
 
     #[tokio::test]

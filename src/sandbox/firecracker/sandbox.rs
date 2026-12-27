@@ -1287,6 +1287,38 @@ impl FirecrackerSandbox {
         let (mem_layer_path, mem_virtual_size, mem_layer_digest) = self
             .snapshot_memory_to_overlaybd(&vm_state_path, snapshot_dir, OverlaybdCompactOutput::Raw)
             .await?;
+        let pending_mem_digest = crate::digest::PendingDigestGuard::new(mem_layer_digest);
+        // When the digest is already available, write it straight into the
+        // config. Otherwise mark the new lower with its size and an empty
+        // digest; publishing or resuming completes it before reading.
+        let (mem_layer_descriptor, pending_mem_layer) =
+            match pending_mem_digest.pending().try_descriptor() {
+                Some(descriptor) => (
+                    overlaybd::LayerDescriptor {
+                        digest: descriptor.sha256,
+                        size: descriptor.size,
+                    },
+                    false,
+                ),
+                None => {
+                    let size = tokio::fs::metadata(&mem_layer_path)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "read captured memory layer metadata '{}'",
+                                mem_layer_path.display()
+                            )
+                        })?
+                        .len();
+                    (
+                        overlaybd::LayerDescriptor {
+                            digest: String::new(),
+                            size,
+                        },
+                        true,
+                    )
+                }
+            };
 
         // Build the memory image config: collect parent layers, make runtime
         // lowers local to this snapshot dir, and compact only if the layer
@@ -1296,10 +1328,6 @@ impl FirecrackerSandbox {
                 Some(config.mem_overlaybd_config.image_config_path.as_path())
             }
             LaunchMode::Fresh(_) => None,
-        };
-        let mem_layer_descriptor = overlaybd::LayerDescriptor {
-            digest: mem_layer_digest.sha256,
-            size: mem_layer_digest.size,
         };
         let (mem_image_config, deferred_mem_compaction) = build_mem_snapshot_image_config(
             resume_mem_image_config_path,
@@ -1330,6 +1358,14 @@ impl FirecrackerSandbox {
                 mem_image_config_path.display()
             )
         })?;
+        // Compaction can replace the appended layer with a merged one; then the
+        // capture digest no longer describes the lower named by the config.
+        let pending_mem_layer = pending_mem_layer
+            && mem_image_config.lowers.iter().any(|lower| {
+                lower.file == mem_layer_path.display().to_string()
+                    && lower.digest.is_empty()
+                    && lower.size > 0
+            });
         // Only after the config is durable: the worker swaps the config the
         // descriptor names.
         if let Some(descriptor) = deferred_mem_compaction.as_ref() {
@@ -1436,6 +1472,17 @@ impl FirecrackerSandbox {
         let manifest = manifest_from_snapshot_config(&snapshot)
             .context("build firecracker snapshot manifest")?;
 
+        let pending_digest = pending_mem_digest.disarm();
+        if pending_mem_layer {
+            crate::snapshot::pending_capture::register_pending_capture_digest(
+                snapshot.mem_overlaybd_config.image_config_path.clone(),
+                mem_layer_path.clone(),
+                pending_digest,
+            );
+        } else {
+            pending_digest.cancel();
+        }
+
         debug!(
             vm_state_path = %snapshot.vm_state_path.display(),
             mem_image_config_path = %snapshot.mem_overlaybd_config.image_config_path.display(),
@@ -1450,7 +1497,7 @@ impl FirecrackerSandbox {
         vm_state_path: &Path,
         snapshot_dir: &Path,
         memory_output: OverlaybdCompactOutput,
-    ) -> Result<(PathBuf, u64, crate::digest::FileDigest)> {
+    ) -> Result<(PathBuf, u64, crate::digest::PendingDigest)> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
         self.fc_instance
@@ -2127,6 +2174,14 @@ impl FirecrackerSandbox {
             .as_ref()
             .context("snapshot rootfs image config is missing")?;
         self.current_rootfs_virtual_size = Some(rootfs_virtual_size);
+
+        // A local resume must never read a mem_image.json whose new memory
+        // lower is still waiting for its capture digest.
+        crate::snapshot::pending_capture::complete_incomplete_mem_image_config(
+            &config.mem_overlaybd_config.image_config_path,
+        )
+        .await
+        .context("complete pending memory capture digest before local resume")?;
 
         self.adopt_warm_firecracker(&config.common);
 
