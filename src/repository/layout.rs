@@ -102,6 +102,15 @@ fn image_tags_prefix(name: &ImageName) -> String {
     format!("{IMAGE_TAGS_PREFIX}{name}/")
 }
 
+/// The unique repository-relative key of one provisional layer upload.
+///
+/// It lives outside `managed-layers/` so no resume, catalog or managed-layer
+/// listing can ever address it; the upload promotes the bytes to the final
+/// digest key and deletes the provisional object.
+pub(crate) fn staging_layer_key(token: &str) -> String {
+    format!("{}{token}", BlobKey::STAGING_LAYERS_PREFIX)
+}
+
 /// Where a repository stores a named maintenance lock. Like the document and
 /// blob keys, this is the only place that names the path.
 ///
@@ -215,6 +224,11 @@ impl BlobKey {
 
     /// The prefix every managed layer's repository-relative key starts with.
     pub(crate) const LAYERS_PREFIX: &'static str = "managed-layers/";
+
+    /// The prefix of the provisional keys a layer upload writes before its
+    /// digest is known. A resume never reads here and no layer key ever names
+    /// this prefix; only the upload and the maintenance sweep touch it.
+    pub(crate) const STAGING_LAYERS_PREFIX: &'static str = "staging-layers/";
 
     /// Where a POSIX repository prepares blobs before storing them, so they
     /// are on the repository's filesystem.
@@ -366,6 +380,10 @@ mod tests {
             role: LayerRole::Rootfs,
         };
         assert_eq!(layer.path(), "managed-layers/sha256:abc");
+        let staging = staging_layer_key("upload-token");
+        assert_eq!(staging, "staging-layers/upload-token");
+        assert!(!staging.starts_with(BlobKey::LAYERS_PREFIX));
+        assert!(BlobKey::digest_from_layer_key(&staging).is_none());
         assert_eq!(
             layer.posix_path(),
             "managed-layers/sha256_abc.overlaybd.commit"

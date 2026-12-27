@@ -7,6 +7,7 @@ use tempfile::NamedTempFile;
 use super::errors::{RepositoryError, RepositoryResult};
 use super::{BlobKey, DocumentCollection, DocumentKey};
 use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
+use crate::digest::FileDigest;
 use crate::types::SnapshotId;
 
 /// How snapshots and volumes are published into one repository.
@@ -87,6 +88,28 @@ pub struct ManagedLayerObject {
     pub last_modified: Option<SystemTime>,
 }
 
+/// The result of storing one local layer file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredLayerFile {
+    /// Digest and size of the bytes stored under the managed-layer key.
+    pub digest: FileDigest,
+    /// `true` when a layer with that digest was already stored, so nothing was
+    /// promoted into a managed layer.
+    pub reused: bool,
+}
+
+/// One object found under `staging-layers/`, a provisional upload that has not
+/// been promoted (or whose process died before cleaning it up).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingLayerObject {
+    /// The repository-relative key the backend stores the object under.
+    pub key: String,
+    /// The object's size in bytes.
+    pub bytes: u64,
+    /// When the object was last written, when the backend reports it.
+    pub last_modified: Option<SystemTime>,
+}
+
 /// How long a maintenance lock object may sit unreleased before a later pass
 /// takes it over. A pass that dies without releasing (a crash, a node lost
 /// mid-sweep) leaves its lock object behind on backends that cannot drop a lock
@@ -143,6 +166,34 @@ fn unsupported<T>(feature: &str) -> RepositoryResult<T> {
     })
 }
 
+/// Rejects a stored digest that disagrees with the capture-side descriptor.
+pub(crate) fn validate_expected_layer_descriptor(
+    source: &Path,
+    actual: &FileDigest,
+    expected_digest: &str,
+    expected_size: u64,
+) -> RepositoryResult<()> {
+    if actual.size != expected_size {
+        return Err(RepositoryError::Backend {
+            message: format!(
+                "managed layer descriptor size mismatch for '{}': descriptor says {}, file has {}",
+                source.display(),
+                expected_size,
+                actual.size
+            ),
+            source: None,
+        });
+    }
+    if actual.sha256 != expected_digest {
+        return Err(RepositoryError::IntegrityMismatch {
+            artifact: format!("'{}'", source.display()),
+            expected: format!("{expected_digest} ({expected_size} bytes)"),
+            actual: format!("{} ({} bytes)", actual.sha256, actual.size),
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
 /// Durable storage shared by every node: small shared documents, snapshot
 /// files and layers, and volume backing layers.
@@ -174,6 +225,43 @@ pub trait Repository: Send + Sync {
     /// digest names its contents; a snapshot file is replaced.
     async fn put_blob(&self, _key: &BlobKey, _body: BlobBody<'_>) -> RepositoryResult<()> {
         unsupported("blob storage")
+    }
+
+    /// Stores one local layer file under its managed-layer key.
+    ///
+    /// `expected` is the capture-side descriptor of `source` when the caller
+    /// already knows it. A layer whose digest already exists is reused without
+    /// writing it again. The default computes the file digest with
+    /// [`FileDigest::describe`] and then stores it with [`Self::put_blob`];
+    /// backends whose store can hash while streaming override it.
+    async fn put_layer_file(
+        &self,
+        role: LayerRole,
+        source: &Path,
+        expected: Option<(&str, u64)>,
+    ) -> RepositoryResult<StoredLayerFile> {
+        let digest = FileDigest::describe(source).await.map_err(|error| {
+            RepositoryError::backend(
+                format!("describe managed layer '{}'", source.display()),
+                error,
+            )
+        })?;
+        if let Some((expected_digest, expected_size)) = expected {
+            validate_expected_layer_descriptor(source, &digest, expected_digest, expected_size)?;
+        }
+        let key = BlobKey::Layer {
+            digest: digest.sha256.clone(),
+            role,
+        };
+        let reused = match self.has_blob(&key).await {
+            Ok(present) => present,
+            Err(RepositoryError::Unsupported { .. }) => false,
+            Err(error) => return Err(error),
+        };
+        if !reused {
+            self.put_blob(&key, BlobBody::File(source)).await?;
+        }
+        Ok(StoredLayerFile { digest, reused })
     }
 
     /// Where readers on this node find a blob: in place on a shared filesystem,
@@ -265,6 +353,17 @@ pub trait Repository: Send + Sync {
     /// a retried pass converges.
     async fn delete_managed_layer(&self, _key: &str) -> RepositoryResult<()> {
         unsupported("managed layer collection")
+    }
+
+    /// Lists every provisional upload object under `staging-layers/`.
+    async fn list_staging_layers(&self) -> RepositoryResult<Vec<StagingLayerObject>> {
+        unsupported("staging layer enumeration")
+    }
+
+    /// Removes one provisional upload object named by its key. A missing
+    /// object is considered success, so a retried sweep converges.
+    async fn delete_staging_layer(&self, _key: &str) -> RepositoryResult<()> {
+        unsupported("staging layer collection")
     }
 
     /// Stores one object under `managed-layers/` under a name that need not be a
