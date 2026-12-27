@@ -189,8 +189,8 @@ impl SnapshotManager {
         artifacts.extend(publication.local_layers.iter().map(|layer| {
             SnapshotP2pArtifact::content_addressed_overlaybd_layer(
                 layer.path(),
-                layer.digest(),
-                layer.size(),
+                layer.digest().expect("stored layer descriptor is known"),
+                layer.size().expect("stored layer descriptor is known"),
             )
         }));
 

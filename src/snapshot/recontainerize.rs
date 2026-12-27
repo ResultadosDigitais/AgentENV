@@ -22,15 +22,15 @@ use crate::overlaybd::{compact_layers, OverlaybdCompactOutput};
 use crate::repository::{RepositoryError, RepositoryResult};
 
 /// A local layer file prepared for upload, plus the content descriptor of
-/// exactly the bytes that will be uploaded.
+/// exactly the bytes that will be uploaded when it is already known.
 ///
 /// Owns the temporary recontainerized copy (when one was produced) so it is
 /// removed once upload and post-commit P2P publication complete.
 #[derive(Debug)]
 pub(crate) struct PreparedLayerUpload {
     path: PathBuf,
-    digest: String,
-    size: u64,
+    digest: Option<String>,
+    size: Option<u64>,
     _temp: Option<NamedTempFile>,
 }
 
@@ -41,9 +41,11 @@ impl PreparedLayerUpload {
         &self.path
     }
 
-    /// `sha256:<hex>` digest of the bytes at [`Self::path`].
-    pub(crate) fn digest(&self) -> &str {
-        &self.digest
+    /// `sha256:<hex>` digest of the bytes at [`Self::path`], when known before
+    /// upload. A raw layer without a capture descriptor has no descriptor yet;
+    /// the repository computes it while uploading.
+    pub(crate) fn digest(&self) -> Option<&str> {
+        self.digest.as_deref()
     }
 
     /// Keep a dense-export temporary file alive when preparation passed it
@@ -54,9 +56,27 @@ impl PreparedLayerUpload {
         }
     }
 
-    /// Byte size of the file at [`Self::path`].
-    pub(crate) fn size(&self) -> u64 {
+    /// Byte size of the file at [`Self::path`], when its descriptor is known.
+    pub(crate) fn size(&self) -> Option<u64> {
         self.size
+    }
+
+    /// The descriptor of the bytes to upload, when known before upload.
+    pub(crate) fn descriptor(&self) -> Option<FileDigest> {
+        match (self.digest.as_ref(), self.size) {
+            (Some(sha256), Some(size)) => Some(FileDigest {
+                size,
+                sha256: sha256.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Records the descriptor the repository returned after storing the file,
+    /// so post-commit publication can reference the exact bytes.
+    pub(crate) fn set_descriptor(&mut self, descriptor: FileDigest) {
+        self.digest = Some(descriptor.sha256);
+        self.size = Some(descriptor.size);
     }
 }
 
@@ -157,29 +177,22 @@ pub(crate) async fn prepare_layer_upload_with(
         })?;
     Ok(PreparedLayerUpload {
         path: recontainerized_path,
-        digest: descriptor.sha256,
-        size: descriptor.size,
+        digest: Some(descriptor.sha256),
+        size: Some(descriptor.size),
         _temp: Some(temp),
     })
 }
 
 /// Upload the source bytes unchanged: honor the trusted descriptor when one
-/// is available, otherwise hash the file.
+/// is available; otherwise leave the descriptor for the repository, which
+/// computes it while uploading instead of reading the file twice.
 async fn passthrough(
     source: &Path,
     trusted: Option<(&str, u64)>,
 ) -> RepositoryResult<PreparedLayerUpload> {
     let (digest, size) = match trusted {
-        Some((digest, size)) => (digest.to_string(), size),
-        None => {
-            let descriptor = FileDigest::describe(source).await.map_err(|e| {
-                RepositoryError::backend(
-                    format!("describe managed layer '{}'", source.display()),
-                    e,
-                )
-            })?;
-            (descriptor.sha256, descriptor.size)
-        }
+        Some((digest, size)) => (Some(digest.to_string()), Some(size)),
+        None => (None, None),
     };
     Ok(PreparedLayerUpload {
         path: source.to_path_buf(),
@@ -289,10 +302,24 @@ mod tests {
             .expect("prepare upload");
 
         assert_eq!(prepared.path(), source);
-        let descriptor = FileDigest::describe(&source).await.expect("describe raw");
-        assert_eq!(prepared.digest(), descriptor.sha256);
-        assert_eq!(prepared.size(), descriptor.size);
+        // Raw passthrough without a capture descriptor leaves the digest to
+        // the repository, which computes it while uploading.
+        assert_eq!(prepared.digest(), None);
+        assert_eq!(prepared.size(), None);
         assert_eq!(probe_zfile(prepared.path()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn raw_passthrough_without_descriptor_does_not_read_the_file() {
+        let temp = TempDir::new().expect("tempdir");
+        let absent = temp.path().join("absent.commit");
+
+        let prepared = prepare_layer_upload(&absent, OverlaybdCompactOutput::Raw, None)
+            .await
+            .expect("raw passthrough must not hash or open the file");
+        assert_eq!(prepared.path(), absent);
+        assert_eq!(prepared.digest(), None);
+        assert_eq!(prepared.size(), None);
     }
 
     #[tokio::test]
@@ -310,10 +337,10 @@ mod tests {
         let descriptor = FileDigest::describe(prepared.path())
             .await
             .expect("describe zfile");
-        assert_eq!(prepared.digest(), descriptor.sha256);
-        assert_eq!(prepared.size(), descriptor.size);
+        assert_eq!(prepared.digest(), Some(descriptor.sha256.as_str()));
+        assert_eq!(prepared.size(), Some(descriptor.size));
         let raw_descriptor = FileDigest::describe(&source).await.expect("describe raw");
-        assert_ne!(prepared.digest(), raw_descriptor.sha256);
+        assert_ne!(prepared.digest(), Some(raw_descriptor.sha256.as_str()));
         // The compressed layer must decode to the same logical contents.
         let expected = read_layer_contents(&source).await;
         assert_eq!(read_layer_contents(prepared.path()).await, expected);
@@ -329,9 +356,8 @@ mod tests {
             .expect("prepare upload");
 
         assert_eq!(prepared.path(), source);
-        let descriptor = FileDigest::describe(&source).await.expect("describe zfile");
-        assert_eq!(prepared.digest(), descriptor.sha256);
-        assert_eq!(prepared.size(), descriptor.size);
+        assert_eq!(prepared.digest(), None);
+        assert_eq!(prepared.size(), None);
     }
 
     #[tokio::test]
@@ -346,8 +372,8 @@ mod tests {
             .await
             .expect("prepare disabled");
         assert_eq!(prepared.path(), raw);
-        assert_eq!(prepared.digest(), "sha256:declared");
-        assert_eq!(prepared.size(), raw_size);
+        assert_eq!(prepared.digest(), Some("sha256:declared"));
+        assert_eq!(prepared.size(), Some(raw_size));
 
         // Enabled on a raw layer: the descriptor was computed over raw bytes,
         // so the recontainerized zfile must be re-hashed.
@@ -358,8 +384,8 @@ mod tests {
         let descriptor = FileDigest::describe(prepared.path())
             .await
             .expect("describe zfile");
-        assert_eq!(prepared.digest(), descriptor.sha256);
-        assert_ne!(prepared.digest(), "sha256:declared");
+        assert_eq!(prepared.digest(), Some(descriptor.sha256.as_str()));
+        assert_ne!(prepared.digest(), Some("sha256:declared"));
 
         // Enabled on an already-zfile layer: the input is uploaded unchanged,
         // so the trusted descriptor still describes the physical bytes.
@@ -370,8 +396,8 @@ mod tests {
                 .await
                 .expect("prepare zfile input");
         assert_eq!(prepared.path(), zfile);
-        assert_eq!(prepared.digest(), "sha256:declared");
-        assert_eq!(prepared.size(), zfile_size);
+        assert_eq!(prepared.digest(), Some("sha256:declared"));
+        assert_eq!(prepared.size(), Some(zfile_size));
     }
 
     #[tokio::test]
