@@ -210,6 +210,8 @@ func schedulerStrategyLabel(strategy string) string {
 		return "random"
 	case "least_loaded":
 		return "least_loaded"
+	case "most_loaded":
+		return "most_loaded"
 	default:
 		return "unknown"
 	}

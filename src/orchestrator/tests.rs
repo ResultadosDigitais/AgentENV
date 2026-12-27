@@ -6977,3 +6977,6 @@ async fn delete_waits_for_an_in_flight_paused_publication() -> anyhow::Result<()
     assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
     Ok(())
 }
+
+#[path = "migration_tests.rs"]
+mod migration_tests;

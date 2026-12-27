@@ -145,19 +145,22 @@ func TestLoadRejectsInvalidAdmissionLayers(t *testing.T) {
 func TestResolvedShapeAdmissionSupportsShadow(t *testing.T) {
 	str := func(v string) *string { return &v }
 	cases := []struct {
-		name     string
-		value    *string
-		want     string
-		enabled  bool
-		shadow   bool
-		observed bool
+		name           string
+		value          *string
+		want           string
+		enabled        bool
+		shadow         bool
+		memoryEnforced bool
+		observed       bool
 	}{
-		{"absent defaults on", nil, ShapeAdmissionOn, true, false, true},
-		{"on", str("on"), ShapeAdmissionOn, true, false, true},
-		{"off", str("off"), ShapeAdmissionOff, false, false, false},
-		{"shadow", str("shadow"), ShapeAdmissionShadow, false, true, true},
-		{"shadow with spaces and case", str("  SHADOW "), ShapeAdmissionShadow, false, true, true},
-		{"unknown fails safe to on", str("sometimes"), ShapeAdmissionOn, true, false, true},
+		{"absent defaults on", nil, ShapeAdmissionOn, true, false, false, true},
+		{"on", str("on"), ShapeAdmissionOn, true, false, false, true},
+		{"off", str("off"), ShapeAdmissionOff, false, false, false, false},
+		{"shadow", str("shadow"), ShapeAdmissionShadow, false, true, false, true},
+		{"shadow with spaces and case", str("  SHADOW "), ShapeAdmissionShadow, false, true, false, true},
+		{"memory", str("memory"), ShapeAdmissionMemory, false, false, true, true},
+		{"memory with spaces and case", str("  MEMORY "), ShapeAdmissionMemory, false, false, true, true},
+		{"unknown fails safe to on", str("sometimes"), ShapeAdmissionOn, true, false, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -171,20 +174,23 @@ func TestResolvedShapeAdmissionSupportsShadow(t *testing.T) {
 			if got := limit.ShapeAdmissionShadow(); got != tc.shadow {
 				t.Fatalf("shadow = %v, want %v", got, tc.shadow)
 			}
+			if got := limit.ShapeAdmissionMemoryEnforced(); got != tc.memoryEnforced {
+				t.Fatalf("memory enforced = %v, want %v", got, tc.memoryEnforced)
+			}
 			if got := limit.ShapeAdmissionObserved(); got != tc.observed {
 				t.Fatalf("observed = %v, want %v", got, tc.observed)
 			}
 		})
 	}
 	var nilLimit *NodeResourceLimit
-	if nilLimit.ShapeAdmissionShadow() || !nilLimit.ShapeAdmissionObserved() {
+	if nilLimit.ShapeAdmissionShadow() || nilLimit.ShapeAdmissionMemoryEnforced() || !nilLimit.ShapeAdmissionObserved() {
 		t.Fatal("nil limit must resolve to on and observe the shape rule")
 	}
 }
 
 func TestAdmissionLayersValidateAcceptsShadow(t *testing.T) {
 	str := func(v string) *string { return &v }
-	for _, value := range []string{"on", "off", "shadow", " SHADOW "} {
+	for _, value := range []string{"on", "off", "shadow", "memory", " MEMORY ", " SHADOW "} {
 		if err := (&NodeResourceLimit{ShapeAdmission: str(value)}).Validate(); err != nil {
 			t.Fatalf("shape_admission %q rejected: %v", value, err)
 		}

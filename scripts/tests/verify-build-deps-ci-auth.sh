@@ -66,6 +66,72 @@ for file in "$services_ci" "$integration"; do
     fi
 done
 
+# --- The agentenv-tests job pulls the integration-test rootfs from the
+# Artifact Registry mirror (GHCR rate-limit follow-up). Scope every assertion
+# to that job: a global grep would pass on the e2e-tests job by accident.
+agentenv_job_block() {
+    awk '
+        /^  agentenv-tests:[[:space:]]*$/ { inside = 1; print; next }
+        inside && /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { exit }
+        inside { print }
+    ' "$integration"
+}
+
+job_block="$(agentenv_job_block)"
+if [[ -z "$job_block" ]]; then
+    fail "integration-tests.yml has no agentenv-tests job"
+else
+    assert_in_job() {
+        if ! printf '%s\n' "$job_block" | grep -Eq -- "$1"; then
+            fail "the agentenv-tests job does not $2"
+        fi
+    }
+    job_contains() {
+        if ! printf '%s\n' "$job_block" | grep -Fq -- "$1"; then
+            fail "the agentenv-tests job does not $2"
+        fi
+    }
+
+    assert_in_job '^[[:space:]]+contents: read$' "keep contents: read"
+    assert_in_job '^[[:space:]]+id-token: write$' "grant id-token: write"
+    assert_in_job '^[[:space:]]+packages: read$' "keep packages: read"
+    job_contains "workload_identity_provider: ${provider}" \
+        "use the pf-gha-agentenv-fork workload identity provider"
+    job_contains "service_account: ${service_account}" \
+        "use the gha-agentenv-fork-ci service account"
+    job_contains "gcloud auth configure-docker ${registry} --quiet" \
+        "configure Docker for ${registry}"
+    job_contains "docker login -u oauth2accesstoken --password-stdin ${registry}" \
+        "write a runtime-readable ${registry} credential entry"
+    job_contains 'config/build_deps.lock.toml' \
+        "resolve the test rootfs reference from config/build_deps.lock.toml"
+    job_contains 'AENV_TEST_ROOTFS_IMAGE' \
+        "export AENV_TEST_ROOTFS_IMAGE for the suite"
+
+    if printf '%s\n' "$job_block" | grep -Eq 'google-github-actions/auth@v?[0-9]'; then
+        fail "the agentenv-tests job pins google-github-actions/auth by a tag instead of a SHA"
+    fi
+    assert_in_job 'google-github-actions/auth@[0-9a-f]{40}([[:space:]]|$)' \
+        "pin google-github-actions/auth by commit SHA"
+
+    job_line_of() {
+        printf '%s\n' "$job_block" | grep -n -m 1 -E -- "$1" | head -n 1 | cut -d: -f1
+    }
+    auth_pos="$(job_line_of 'google-github-actions/auth@')"
+    login_pos="$(job_line_of 'docker login -u oauth2accesstoken')"
+    resolve_pos="$(job_line_of 'config/build_deps\.lock\.toml')"
+    test_pos="$(job_line_of 'make test-agent-integration')"
+    if [[ -z "$auth_pos" || -z "$test_pos" || "$auth_pos" -ge "$test_pos" ]]; then
+        fail "the agentenv-tests job does not authenticate before make test-agent-integration"
+    fi
+    if [[ -z "$login_pos" || "$login_pos" -ge "$test_pos" ]]; then
+        fail "the agentenv-tests job does not write the runtime credential before make test-agent-integration"
+    fi
+    if [[ -z "$resolve_pos" || "$resolve_pos" -ge "$test_pos" ]]; then
+        fail "the agentenv-tests job does not resolve the test rootfs before make test-agent-integration"
+    fi
+fi
+
 # Ordering: the auth step must come before the first pull in each workflow.
 auth_line_in() {
     grep -n 'google-github-actions/auth@' "$1" | head -n 1 | cut -d: -f1

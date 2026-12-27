@@ -197,8 +197,10 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 		shape.status = schedulerv1.TemplateShapeStatus_TEMPLATE_SHAPE_STATUS_LOOKUP_FAILED
 	}
 	// A create whose template shape could not be read must not be admitted
-	// blind once the shape rule decides and a memory ceiling exists.
-	if reserve && !bodyHasShape && s.resourceLimit.ShapeAdmissionEnabled() &&
+	// blind once the shape rule decides and a memory ceiling exists. Both "on"
+	// and "memory" decide the memory ceiling, so both refuse an unreadable
+	// template the same way.
+	if reserve && !bodyHasShape && shapeAdmissionDecidesMemory(s.resourceLimit) &&
 		memoryLimitConfigured(s.resourceLimit) && shape.lookupFailed() {
 		recordShapeAdmission(shapeKindCreate, shapeOutcomeUnknownShape, shapeReasonUnknownTemplateShape)
 		s.logger.Warn("scheduler refused create with unknown template shape",
@@ -217,6 +219,12 @@ func (s *Service) Schedule(_ context.Context, req *schedulerv1.ScheduleRequest) 
 		// The body shape filters exactly as before in every mode; shadow only
 		// records the verdict on top of the same decision.
 		eligible = s.projectCreateShape(eligible, bodyMemory, bodyCPU, shape, true)
+	case reserve && s.resourceLimit.ShapeAdmissionMemoryEnforced() && shape.resolved():
+		// OPSAI-10759: the memory mode projects the resolved template shape and
+		// decides ONLY the memory ceiling, so a create can no longer land on a
+		// node whose cgroup the new VM would overflow.
+		reserveMemory, reserveCPU = shape.memoryBytes, shape.cpuCount
+		eligible = s.projectCreateShapeWith(eligible, shape.memoryBytes, shape.cpuCount, shape, true, EvaluateShapeMemoryAdmission)
 	case reserve && s.resourceLimit.ShapeAdmissionEnabled() && shape.resolved():
 		reserveMemory, reserveCPU = shape.memoryBytes, shape.cpuCount
 		eligible = s.projectCreateShape(eligible, shape.memoryBytes, shape.cpuCount, shape, true)
@@ -276,6 +284,12 @@ func poolUnavailable(pool string) error {
 	}
 	return status.Error(codes.Unavailable, fmt.Sprintf("no nodes available in pool %q", pool))
 }
+
+// reasonUnknownPausedShape is the named reason a resume is deferred when the
+// scheduler cannot resolve the paused sandbox's shape from the heartbeat or the
+// gateway. The response carries it so the caller reads a typed deviation with a
+// reason instead of an empty refusal (OPSAI-10759).
+const reasonUnknownPausedShape = "unknown_paused_shape"
 
 // poolDeferredReason is the resume refusal reason when the owner is outside the
 // requested pool and the sandbox cannot move. It names the pool so the reason
@@ -375,6 +389,14 @@ func memoryLimitConfigured(limit *config.NodeResourceLimit) bool {
 	return limit != nil && (limit.MaxMemoryAllocatedPercent != nil || limit.MaxAllocatedMemoryMarginBytes != nil)
 }
 
+// shapeAdmissionDecidesMemory reports whether the mode decides the memory
+// ceiling on create: "on" decides every layer and "memory" decides only the
+// memory one. An unreadable template shape must be refused in both, never
+// admitted blind.
+func shapeAdmissionDecidesMemory(limit *config.NodeResourceLimit) bool {
+	return limit != nil && (limit.ShapeAdmissionEnabled() || limit.ShapeAdmissionMemoryEnforced())
+}
+
 // projectCreateShape applies the shape rule to the candidates. enforce drops
 // the nodes that do not admit the shape; with it false every candidate is
 // returned unchanged, because shadow must not change the decision. When shadow
@@ -383,10 +405,23 @@ func memoryLimitConfigured(limit *config.NodeResourceLimit) bool {
 // resolved template shape is enforced only in "on" and merely observed in
 // "shadow".
 func (s *Service) projectCreateShape(nodes []RichNode, memoryBytes uint64, cpuCount uint32, shape templateShape, enforce bool) []RichNode {
+	return s.projectCreateShapeWith(nodes, memoryBytes, cpuCount, shape, enforce, EvaluateShapeAdmission)
+}
+
+// projectCreateShapeWith is projectCreateShape over an injected rule, so the
+// "memory" mode projects the same shape and decides only the memory ceiling.
+func (s *Service) projectCreateShapeWith(
+	nodes []RichNode,
+	memoryBytes uint64,
+	cpuCount uint32,
+	shape templateShape,
+	enforce bool,
+	evaluate func(RichNode, uint64, uint32, *config.NodeResourceLimit) (bool, string),
+) []RichNode {
 	shadow := s.resourceLimit != nil && s.resourceLimit.ShapeAdmissionShadow()
 	admitted := make([]RichNode, 0, len(nodes))
 	for _, node := range nodes {
-		ok, reason := EvaluateShapeAdmission(node, memoryBytes, cpuCount, s.resourceLimit)
+		ok, reason := evaluate(node, memoryBytes, cpuCount, s.resourceLimit)
 		if ok {
 			admitted = append(admitted, node)
 		}
@@ -841,17 +876,29 @@ func (s *Service) ScheduleResume(_ context.Context, req *schedulerv1.ScheduleRes
 		return &schedulerv1.ScheduleResumeResponse{Node: owner.ToProto(), Admitted: true}, nil
 	}
 
-	plan := s.planResume(sandboxID, owner, req)
+	// "on" decides every layer; "memory" decides only the memory ceiling, so a
+	// CPU-hot or disk-busy node cannot defer a resume that fits the cgroup.
+	evaluate := EvaluateShapeAdmission
+	if s.resourceLimit.ShapeAdmissionMemoryEnforced() {
+		evaluate = EvaluateShapeMemoryAdmission
+	}
+	plan := s.planResumeWith(sandboxID, owner, req, evaluate)
 	switch {
 	case !plan.known:
 		// No shape means the projection cannot be evaluated. Defer instead of
-		// over-admitting: fail-closed on an unknown shape.
+		// over-admitting: fail-closed on an unknown shape, and NAME the reason
+		// so the caller reads a typed deviation, never an empty one.
 		recordResumeAdmission("unknown_shape")
 		s.logger.Warn("scheduler deferred resume with unknown paused shape",
 			zap.String("sandbox_id", sandboxID),
 			zap.String("node_id", owner.ID),
+			zap.String("reason", reasonUnknownPausedShape),
 		)
-		return &schedulerv1.ScheduleResumeResponse{Node: owner.ToProto(), Admitted: false}, nil
+		return &schedulerv1.ScheduleResumeResponse{
+			Node:     owner.ToProto(),
+			Admitted: false,
+			Reason:   reasonUnknownPausedShape,
+		}, nil
 	case plan.admitted && !plan.moved:
 		recordResumeAdmission("owner")
 		return &schedulerv1.ScheduleResumeResponse{
@@ -904,10 +951,22 @@ type resumePlan struct {
 }
 
 // planResume decides where a paused sandbox resumes and reserves its shape
-// there. The whole read-project-decide-reserve sequence runs under the
-// admission lock, and the reservation of a repeated resume replaces the
-// sandbox's own previous reservation instead of counting it twice.
+// there with the full shape rule ("on").
 func (s *Service) planResume(sandboxID string, owner Node, req *schedulerv1.ScheduleResumeRequest) resumePlan {
+	return s.planResumeWith(sandboxID, owner, req, EvaluateShapeAdmission)
+}
+
+// planResumeWith is planResume over an injected rule, so the "memory" mode
+// decides resume admission by the memory ceiling only. The whole
+// read-project-decide-reserve sequence runs under the admission lock, and the
+// reservation of a repeated resume replaces the sandbox's own previous
+// reservation instead of counting it twice.
+func (s *Service) planResumeWith(
+	sandboxID string,
+	owner Node,
+	req *schedulerv1.ScheduleResumeRequest,
+	evaluate func(RichNode, uint64, uint32, *config.NodeResourceLimit) (bool, string),
+) resumePlan {
 	s.lockAdmission()
 	defer s.unlockAdmission()
 
@@ -923,7 +982,7 @@ func (s *Service) planResume(sandboxID string, owner Node, req *schedulerv1.Sche
 	if ownerInPool {
 		ownerRich := s.projectReservationsExcept([]RichNode{s.richNode(owner.ID)}, sandboxID)[0]
 		var admitted bool
-		admitted, reason = EvaluateShapeAdmission(ownerRich, memoryBytes, cpuCount, s.resourceLimit)
+		admitted, reason = evaluate(ownerRich, memoryBytes, cpuCount, s.resourceLimit)
 		if admitted {
 			return resumePlan{
 				known:         true,
@@ -939,7 +998,7 @@ func (s *Service) planResume(sandboxID string, owner Node, req *schedulerv1.Sche
 		return resumePlan{known: true, reason: reason, node: owner}
 	}
 
-	candidates := s.resumeCandidates(owner.ID, memoryBytes, cpuCount, sandboxID, requestedPool)
+	candidates := s.resumeCandidatesWith(owner.ID, memoryBytes, cpuCount, sandboxID, requestedPool, evaluate)
 	selected, selectErr := s.strategy.Select(candidates, nil)
 	if selectErr != nil {
 		// A pool request whose pool has no admitted candidate names the pool in
@@ -1000,10 +1059,24 @@ func (s *Service) richNode(nodeID string) RichNode {
 }
 
 // resumeCandidates returns every node except the owner that admits the paused
-// shape, using the existing scheduling filters. In-flight reservations, except
-// the resuming sandbox's own (excludeKey), are projected before filtering. The
-// pool filter keeps cross-node resume inside the requested pool.
+// shape under the full shape rule ("on").
 func (s *Service) resumeCandidates(ownerID string, memoryBytes uint64, cpuCount uint32, excludeKey string, pool string) []RichNode {
+	return s.resumeCandidatesWith(ownerID, memoryBytes, cpuCount, excludeKey, pool, EvaluateShapeAdmission)
+}
+
+// resumeCandidatesWith returns every node except the owner that admits the
+// paused shape under the injected rule, using the existing scheduling filters.
+// In-flight reservations, except the resuming sandbox's own (excludeKey), are
+// projected before filtering. The pool filter keeps cross-node resume inside
+// the requested pool.
+func (s *Service) resumeCandidatesWith(
+	ownerID string,
+	memoryBytes uint64,
+	cpuCount uint32,
+	excludeKey string,
+	pool string,
+	evaluate func(RichNode, uint64, uint32, *config.NodeResourceLimit) (bool, string),
+) []RichNode {
 	discovered := FilterByPool(
 		s.nodes.Snapshot( /* allowLingering */ false),
 		pool,
@@ -1020,18 +1093,30 @@ func (s *Service) resumeCandidates(ownerID string, memoryBytes uint64, cpuCount 
 	rich = s.annotateCapacity(rich)
 	rich = s.projectReservationsExcept(rich, excludeKey)
 	rich = FilterByResourceLimit(rich, s.resourceLimit)
-	return filterByShape(rich, memoryBytes, cpuCount, s.resourceLimit)
+	return filterByShapeWith(rich, memoryBytes, cpuCount, s.resourceLimit, evaluate)
 }
 
 // filterByShape drops nodes whose projected snapshot with the given shape
-// violates a capacity limit.
+// violates a capacity limit under the full shape rule ("on").
 func filterByShape(nodes []RichNode, memoryBytes uint64, cpuCount uint32, limit *config.NodeResourceLimit) []RichNode {
+	return filterByShapeWith(nodes, memoryBytes, cpuCount, limit, EvaluateShapeAdmission)
+}
+
+// filterByShapeWith drops nodes whose projected snapshot with the given shape
+// violates a capacity limit under the injected rule.
+func filterByShapeWith(
+	nodes []RichNode,
+	memoryBytes uint64,
+	cpuCount uint32,
+	limit *config.NodeResourceLimit,
+	evaluate func(RichNode, uint64, uint32, *config.NodeResourceLimit) (bool, string),
+) []RichNode {
 	if limit == nil {
 		return nodes
 	}
 	admitted := make([]RichNode, 0, len(nodes))
 	for _, node := range nodes {
-		if ok, _ := EvaluateShapeAdmission(node, memoryBytes, cpuCount, limit); ok {
+		if ok, _ := evaluate(node, memoryBytes, cpuCount, limit); ok {
 			admitted = append(admitted, node)
 		}
 	}

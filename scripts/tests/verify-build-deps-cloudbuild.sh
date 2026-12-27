@@ -36,6 +36,14 @@ for key in substitutions steps; do
     fi
 done
 
+step_block() {
+    awk -v id="$1" '
+        $0 ~ "^[[:space:]]*- id: " id "[[:space:]]*$" { inside = 1; print; next }
+        inside && /^[[:space:]]*- id: / { exit }
+        inside { print }
+    ' "$config"
+}
+
 # Destination repository and tag are pinned.
 grep -Eq '^[[:space:]]+_IMAGE:[[:space:]]+us-central1-docker\.pkg\.dev/rd-sre-stg-01/agentenv/agentenv-build-deps$' "$config" ||
     fail "_IMAGE does not name the rd-sre-stg-01/agentenv reserve repository"
@@ -48,14 +56,47 @@ grep -Fq 'scripts/deps/stage_build_deps.sh' "$config" ||
 grep -Fq 'config/build_deps.lock.toml' "$config" ||
     fail "the lock file is not referenced"
 
-# Single-architecture build: linux/amd64, no multi-architecture switch.
-grep -Fq -- '--platform linux/amd64' "$config" ||
-    fail "the image build does not pin --platform linux/amd64"
-grep -Fq 'deploy/cloudbuild/Dockerfile.build-deps' "$config" ||
-    fail "the image build does not use deploy/cloudbuild/Dockerfile.build-deps"
-if grep -Eqi 'arm64|aarch64|TARGETARCH|buildx|--manifest|multi-arch' "$config"; then
-    fail "the config has a multi-architecture switch; the reserve is amd64 only"
+# Single-architecture reserve build: linux/amd64, no multi-architecture switch.
+# Scoped to the reserve image build step so the rootfs mirror step, which pulls
+# an upstream image by digest, is not judged by this rule.
+build_step="$(step_block build)"
+if [[ -z "$build_step" ]]; then
+    fail "the config has no build step"
 fi
+if ! printf '%s\n' "$build_step" | grep -Fq -- '--platform linux/amd64'; then
+    fail "the image build does not pin --platform linux/amd64"
+fi
+if ! printf '%s\n' "$build_step" | grep -Fq 'deploy/cloudbuild/Dockerfile.build-deps'; then
+    fail "the image build does not use deploy/cloudbuild/Dockerfile.build-deps"
+fi
+if printf '%s\n' "$build_step" | grep -Eqi 'arm64|aarch64|TARGETARCH|buildx|--manifest|multi-arch'; then
+    fail "the reserve build step has a multi-architecture switch; the reserve is amd64 only"
+fi
+
+# --- Integration-test rootfs mirror (GHCR rate-limit follow-up). The mirror
+# step pulls the pinned upstream image once and publishes it to the private
+# Artifact Registry repository; agentenv-tests pulls the digest from there.
+grep -Eq '^[[:space:]]+_TEST_ROOTFS_IMAGE:[[:space:]]+us-central1-docker\.pkg\.dev/rd-sre-stg-01/agentenv/agentenv-test-rootfs$' "$config" ||
+    fail "_TEST_ROOTFS_IMAGE does not name the rd-sre-stg-01/agentenv test rootfs repository"
+grep -Eq '^[[:space:]]+_TEST_ROOTFS_SOURCE:[[:space:]]+[a-z0-9./_-]+@sha256:[0-9a-f]{64}$' "$config" ||
+    fail "_TEST_ROOTFS_SOURCE is not pinned as repo@sha256:<64 hex>"
+grep -Eq '^[[:space:]]+_ROOTFS_TAG:[[:space:]]+noble-[0-9a-f]{12}$' "$config" ||
+    fail "_ROOTFS_TAG is not noble-<12 hex>"
+
+mirror_step="$(step_block mirror-test-rootfs)"
+if [[ -z "$mirror_step" ]]; then
+    fail "the config has no mirror-test-rootfs step"
+else
+    # shellcheck disable=SC2016 # the literal ${_TEST_ROOTFS_*} is what the YAML must contain
+    printf '%s\n' "$mirror_step" | grep -Fq 'docker pull "${_TEST_ROOTFS_SOURCE}"' ||
+        fail "the mirror step does not pull the pinned test rootfs source"
+    # shellcheck disable=SC2016
+    printf '%s\n' "$mirror_step" | grep -Fq 'docker push "${_TEST_ROOTFS_IMAGE}:${_ROOTFS_TAG}"' ||
+        fail "the mirror step does not push the tag to the Artifact Registry mirror"
+fi
+# shellcheck disable=SC2016
+grep -Fq 'gcloud artifacts docker images describe "${_TEST_ROOTFS_IMAGE}:${_ROOTFS_TAG}"' "$config" ||
+    fail "the report step does not print the published mirror digest"
 
 # The run publishes the tag and logs the digest plus every file digest.
 # shellcheck disable=SC2016 # the literal ${_IMAGE}:${_TAG} is what the YAML must contain
@@ -72,7 +113,7 @@ grep -Fq -- "--format='get(image_summary.digest)'" "$config" ||
     fail "the config does not quote --format='get(image_summary.digest)'"
 grep -Fq 'sha256sum' "$config" ||
     fail "the config does not log the sha256 of each staged file"
-grep -Fq 'gcloud builds submit --project rd-sre-stg-01 --config deploy/cloudbuild/agentenv-build-deps.cloudbuild.yaml --substitutions _TAG=v0.4.46-1.15.1-patch-v1 .' "$config" ||
+grep -Fq 'gcloud builds submit --project rd-sre-stg-01 --config deploy/cloudbuild/agentenv-build-deps.cloudbuild.yaml --substitutions _TAG=v0.4.46-1.15.1-patch-v1,_ROOTFS_TAG=noble-4c2d74092d4a,_TEST_ROOTFS_SOURCE=ghcr.io/linuxserver/baseimage-ubuntu@sha256:4c2d74092d4a5b404233a4bf567ef63f5088e4c1e9e113e71635dc3a63adc882,_TEST_ROOTFS_IMAGE=us-central1-docker.pkg.dev/rd-sre-stg-01/agentenv/agentenv-test-rootfs .' "$config" ||
     fail "the header does not carry the exact owner command on one line"
 
 # The reserve image holds exactly the three staged artifacts.
