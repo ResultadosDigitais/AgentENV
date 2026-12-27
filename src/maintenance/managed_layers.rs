@@ -73,7 +73,7 @@ use tracing::{info, warn};
 
 use crate::image::{ImageCatalog, PublishedImage};
 use crate::repository::{
-    DocumentCollection, DocumentKey, MaintenanceLock, ManagedLayerObject, Repository,
+    BlobKey, DocumentCollection, DocumentKey, MaintenanceLock, ManagedLayerObject, Repository,
     RepositoryError, RepositoryResult,
 };
 
@@ -391,6 +391,12 @@ where
         }
     }
 
+    // Provisional uploads are never readable by a resume, so a stale one is
+    // safe to remove even in report mode; the grace period only protects an
+    // upload still in flight.
+    let (staging_deleted, staging_bytes) =
+        sweep_staging_layers(repository, request.grace, &mut report).await;
+
     let elapsed = started.elapsed();
     record_pass_metrics(&report, elapsed);
     info!(
@@ -407,9 +413,53 @@ where
         reclaimed_bytes = report.reclaimed_bytes,
         failures = report.failures.len(),
         downgraded = report.downgraded_reason.is_some(),
+        staging_deleted_layers = staging_deleted,
+        staging_reclaimed_bytes = staging_bytes,
         "managed layer collection pass finished"
     );
     Ok(report)
+}
+
+/// Removes provisional upload objects under `staging-layers/` older than
+/// `grace`, leaving recent ones alone so an upload in flight is never deleted.
+async fn sweep_staging_layers<R: Repository + ?Sized>(
+    repository: &R,
+    grace: Duration,
+    report: &mut ManagedLayerCollectReport,
+) -> (u64, u64) {
+    let objects = match repository.list_staging_layers().await {
+        Ok(objects) => objects,
+        // POSIX repositories link local layers in place and never stage.
+        Err(RepositoryError::Unsupported { .. }) => return (0, 0),
+        Err(error) => {
+            report.failures.push(ManagedLayerCollectFailure {
+                key: BlobKey::STAGING_LAYERS_PREFIX.to_owned(),
+                message: error.to_string(),
+            });
+            return (0, 0);
+        }
+    };
+    let mut deleted = 0u64;
+    let mut reclaimed_bytes = 0u64;
+    for object in objects {
+        if !modified_past_grace(object.last_modified, grace) {
+            continue;
+        }
+        match repository.delete_staging_layer(&object.key).await {
+            Ok(()) => {
+                deleted += 1;
+                reclaimed_bytes += object.bytes;
+            }
+            Err(error) => report.failures.push(ManagedLayerCollectFailure {
+                key: object.key,
+                message: error.to_string(),
+            }),
+        }
+    }
+    metrics::counter!("agentenv_staging_layer_collect_deleted_layers_total").increment(deleted);
+    metrics::counter!("agentenv_staging_layer_collect_reclaimed_bytes_total")
+        .increment(reclaimed_bytes);
+    (deleted, reclaimed_bytes)
 }
 
 fn now_unix_ms() -> u64 {
@@ -658,8 +708,11 @@ async fn release<R: Repository + ?Sized>(repository: &R, lock: MaintenanceLock) 
 /// without a timestamp the pass cannot prove it is not a layer a publication in
 /// flight just uploaded.
 fn expired(object: &ManagedLayerObject, grace: Duration) -> bool {
-    object
-        .last_modified
+    modified_past_grace(object.last_modified, grace)
+}
+
+fn modified_past_grace(last_modified: Option<std::time::SystemTime>, grace: Duration) -> bool {
+    last_modified
         .and_then(|modified| modified.elapsed().ok())
         .is_some_and(|age| age >= grace)
 }
@@ -917,5 +970,101 @@ impl VolumeCitation {
 
     fn collect_into(self, cited: &mut BTreeSet<String>) {
         collect_refs(self.backing_layers, cited);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::repository::StagingLayerObject;
+
+    struct StagingRepository {
+        objects: Mutex<Vec<StagingLayerObject>>,
+        deleted: Mutex<Vec<String>>,
+        unsupported: bool,
+    }
+
+    #[async_trait]
+    impl Repository for StagingRepository {
+        async fn list_staging_layers(&self) -> RepositoryResult<Vec<StagingLayerObject>> {
+            if self.unsupported {
+                return Err(RepositoryError::Unsupported {
+                    feature: "staging layer enumeration".to_owned(),
+                });
+            }
+            Ok(self.objects.lock().unwrap().clone())
+        }
+
+        async fn delete_staging_layer(&self, key: &str) -> RepositoryResult<()> {
+            self.deleted.lock().unwrap().push(key.to_owned());
+            self.objects
+                .lock()
+                .unwrap()
+                .retain(|object| object.key != key);
+            Ok(())
+        }
+    }
+
+    fn staging_object(key: &str, age: Option<Duration>) -> StagingLayerObject {
+        StagingLayerObject {
+            key: key.to_owned(),
+            bytes: 10,
+            last_modified: age.map(|age| SystemTime::now() - age),
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_sweep_removes_only_objects_past_grace_and_is_idempotent() {
+        let repository = StagingRepository {
+            objects: Mutex::new(vec![
+                staging_object("staging-layers/old", Some(Duration::from_secs(7200))),
+                staging_object("staging-layers/recent", Some(Duration::from_secs(1))),
+                staging_object("staging-layers/unknown", None),
+            ]),
+            deleted: Mutex::new(Vec::new()),
+            unsupported: false,
+        };
+        let mut report = ManagedLayerCollectReport::default();
+
+        let swept = sweep_staging_layers(&repository, Duration::from_secs(3600), &mut report).await;
+        assert_eq!(swept, (1, 10));
+        assert_eq!(
+            repository.deleted.lock().unwrap().as_slice(),
+            ["staging-layers/old"]
+        );
+        let remaining: Vec<String> = repository
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|object| object.key.clone())
+            .collect();
+        assert_eq!(
+            remaining,
+            ["staging-layers/recent", "staging-layers/unknown"],
+            "recent or age-less uploads must never be collected"
+        );
+
+        let again = sweep_staging_layers(&repository, Duration::from_secs(3600), &mut report).await;
+        assert_eq!(again, (0, 0));
+        assert_eq!(repository.deleted.lock().unwrap().len(), 1);
+        assert!(report.failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn staging_sweep_ignores_a_backend_without_staging() {
+        let repository = StagingRepository {
+            objects: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+            unsupported: true,
+        };
+        let mut report = ManagedLayerCollectReport::default();
+        let swept = sweep_staging_layers(&repository, Duration::from_secs(3600), &mut report).await;
+        assert_eq!(swept, (0, 0));
+        assert!(report.failures.is_empty());
     }
 }

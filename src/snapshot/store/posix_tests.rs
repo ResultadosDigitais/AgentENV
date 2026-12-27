@@ -16,7 +16,7 @@ use crate::cfg::OverlaybdCompressionAlgorithm;
 use crate::digest::FileDigest;
 use crate::overlaybd::OverlaybdCompactOutput;
 use crate::repository::backends::PosixFsRepository;
-use crate::repository::{BlobKey, LayerRole};
+use crate::repository::{BlobKey, LayerDigestExpectation, LayerRole};
 use crate::snapshot::mock::write_mock_built_artifacts;
 use crate::snapshot::store::{store_snapshot, LayerStore};
 use crate::snapshot::{
@@ -198,20 +198,19 @@ async fn store_snapshot_uses_declared_local_layer_descriptor() {
     let local_dir = tempdir.path().join("local");
     let (rootfs_lower, _, manifest) =
         write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
-    // Deliberately not the content digest: this verifies that descriptor
-    // backed import trusts the descriptor instead of re-hashing the file.
-    let declared_digest = "sha256:declared-rootfs";
+    let declared = FileDigest::describe_blocking(&rootfs_lower).expect("describe declared rootfs");
     fs::write(
         &manifest.rootfs.image_config_path,
         format!(
             r#"{{
   "repoBlobUrl": "",
-  "lowers": [{{ "file": "{}", "digest": "{}", "size": 10 }}],
+  "lowers": [{{ "file": "{}", "digest": "{}", "size": {} }}],
   "upper": {{}},
   "resultFile": ""
 }}"#,
             rootfs_lower.display(),
-            declared_digest
+            declared.sha256,
+            declared.size
         ),
     )
     .expect("write descriptor rootfs image config");
@@ -222,8 +221,8 @@ async fn store_snapshot_uses_declared_local_layer_descriptor() {
 
     match &built.rootfs_layers[0] {
         crate::snapshot::OverlaybdLayerRef::Managed(layer) => {
-            assert_eq!(layer.digest, declared_digest);
-            assert_eq!(layer.size, 10);
+            assert_eq!(layer.digest, declared.sha256);
+            assert_eq!(layer.size, declared.size);
             let path = layer_file(&layer.digest);
             assert!(tempdir.path().join(path).exists());
         }
@@ -231,6 +230,48 @@ async fn store_snapshot_uses_declared_local_layer_descriptor() {
             panic!("expected managed rootfs layer")
         }
     }
+}
+
+#[tokio::test]
+async fn store_snapshot_rejects_a_descriptor_whose_digest_diverges() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let repository = test_repository(tempdir.path());
+    let snapshot_id = SnapshotId::generate();
+    let local_dir = tempdir.path().join("local");
+    let (rootfs_lower, _, manifest) =
+        write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
+    let size = fs::metadata(&rootfs_lower).expect("rootfs metadata").len();
+    let declared_digest = crate::digest::sha256_digest(b"not-the-file");
+    fs::write(
+        &manifest.rootfs.image_config_path,
+        format!(
+            r#"{{
+  "repoBlobUrl": "",
+  "lowers": [{{ "file": "{}", "digest": "{}", "size": {} }}],
+  "upper": {{}},
+  "resultFile": ""
+}}"#,
+            rootfs_lower.display(),
+            declared_digest,
+            size
+        ),
+    )
+    .expect("write divergent rootfs image config");
+
+    let err = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
+        .await
+        .expect_err("a diverging digest must fail the publication");
+    assert!(
+        matches!(
+            err,
+            crate::repository::RepositoryError::IntegrityMismatch { .. }
+        ),
+        "expected IntegrityMismatch, got {err:?}"
+    );
+    assert!(
+        !tempdir.path().join(layer_file(&declared_digest)).exists(),
+        "the final key must not exist after a digest mismatch"
+    );
 }
 
 #[tokio::test]
@@ -302,7 +343,7 @@ async fn store_snapshot_links_dense_exports_in_from_staging() {
     let staged = built
         .local_layers
         .iter()
-        .find(|upload| upload.digest() == layer.digest)
+        .find(|upload| upload.digest() == Some(layer.digest.as_str()))
         .expect("dense export kept for publication");
     let staging_dir = tempdir.path().join("staging");
     assert!(staged.path().starts_with(&staging_dir));
@@ -540,7 +581,11 @@ async fn a_published_layer_the_repository_lost_is_uploaded_again() {
     let captured = tempdir.path().join("captured.commit");
     write_sealed_layer(&captured, 0x22, false).await;
     let published = compressing_store(&repository)
-        .store_layer(&captured, None, LayerRole::Memory)
+        .store_layer(
+            &captured,
+            LayerDigestExpectation::Unknown,
+            LayerRole::Memory,
+        )
         .await
         .expect("first publication");
     let stored = root.join(
@@ -554,7 +599,11 @@ async fn a_published_layer_the_repository_lost_is_uploaded_again() {
 
     let mut second = compressing_store(&repository);
     let again = second
-        .store_layer(&captured, None, LayerRole::Memory)
+        .store_layer(
+            &captured,
+            LayerDigestExpectation::Unknown,
+            LayerRole::Memory,
+        )
         .await
         .expect("second publication");
 
@@ -571,7 +620,7 @@ async fn another_file_under_a_published_path_is_compressed() {
     let layer = tempdir.path().join("layer.commit");
     write_sealed_layer(&layer, 0x33, false).await;
     let before = compressing_store(&repository)
-        .store_layer(&layer, None, LayerRole::Memory)
+        .store_layer(&layer, LayerDigestExpectation::Unknown, LayerRole::Memory)
         .await
         .expect("first publication");
     let compacted = tempdir.path().join("compacted.commit");
@@ -580,7 +629,7 @@ async fn another_file_under_a_published_path_is_compressed() {
 
     let mut second = compressing_store(&repository);
     let after = second
-        .store_layer(&layer, None, LayerRole::Memory)
+        .store_layer(&layer, LayerDigestExpectation::Unknown, LayerRole::Memory)
         .await
         .expect("second publication");
 

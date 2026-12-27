@@ -349,6 +349,7 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
     .into_parts();
     let provider = test_p2p_transport(workspace.path(), "provider").await?;
     let consumer = test_p2p_transport(workspace.path(), "consumer").await?;
+    let repository_check = repository.clone();
     let manager = SnapshotManager::from_parts(repository, resolver.clone(), Some(provider.clone()));
     let artifacts_root = workspace.path().join("local-artifacts");
     let (rootfs_digest, memory_digest, memory_lower_path, manifest) =
@@ -414,6 +415,35 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
         .into_bytes();
     assert_eq!(object_bytes.as_ref(), source_zfile_bytes.as_slice());
     assert_peer_layer(&provider, &consumer, &memory_digest, &object_bytes).await?;
+    let rootfs_object_bytes = fixture
+        .client
+        .get_object()
+        .bucket(&fixture.bucket)
+        .key(format!("{prefix}/managed-layers/{rootfs_digest}"))
+        .send()
+        .await?
+        .body
+        .collect()
+        .await?
+        .into_bytes();
+    assert_eq!(digest_for_bytes(&rootfs_object_bytes), rootfs_digest);
+    assert!(
+        repository_check.list_staging_layers().await?.is_empty(),
+        "staging-layers/ must be empty after a successful publication"
+    );
+    let staging_objects = fixture
+        .client
+        .list_objects_v2()
+        .bucket(&fixture.bucket)
+        .prefix(format!("{prefix}/staging-layers/"))
+        .send()
+        .await?;
+    assert_eq!(
+        staging_objects.contents().len(),
+        0,
+        "the bucket must hold no provisional upload: {:?}",
+        staging_objects.contents()
+    );
     assert!(
         fixture
             .object_exists(&format!("{prefix}/artifacts/{snapshot_id}/vm_state.bin"))
@@ -456,6 +486,44 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
         mem_config["lowers"][0]["size"],
         source_zfile_bytes.len() as u64
     );
+
+    // Simulate another node: fresh backend, fresh local cache, same bucket.
+    // The snapshot must resolve there and its layers must be readable from
+    // the store alone.
+    let node_two = workspace.path().join("oss-cache-node-two");
+    let (repository_two, resolver_two) = OssBackend::new_with_publish_compression(
+        &oss,
+        node_two,
+        &SnapshotPublishCompressionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    )?
+    .into_parts();
+    let manager_two = SnapshotManager::from_parts(repository_two, resolver_two, None);
+    let runnable_two = manager_two
+        .load_runnable(snapshot_id.to_string())
+        .await?
+        .context("snapshot must resolve on a clean node")?;
+    assert!(runnable_two.manifest().vm_state.path.exists());
+    assert!(runnable_two.manifest().memory.image_config_path.exists());
+    assert!(runnable_two.manifest().rootfs.image_config_path.exists());
+    let mem_config_two: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        runnable_two.manifest().memory.image_config_path.as_path(),
+    )?)?;
+    assert_eq!(mem_config_two["lowers"][0]["digest"], memory_digest);
+    assert_eq!(
+        mem_config_two["lowers"][0]["size"],
+        source_zfile_bytes.len() as u64
+    );
+    let node_two_layer = workspace.path().join("node-two-memory.commit");
+    std::fs::write(&node_two_layer, &object_bytes)?;
+    assert_eq!(
+        read_lsmt_contents(&node_two_layer).await?,
+        read_lsmt_contents(&memory_lower_path).await?,
+        "the layer fetched from the store must decode to the captured memory contents"
+    );
+    assert!(repository_check.list_staging_layers().await?.is_empty());
 
     consumer.shutdown().await?;
     provider.shutdown().await?;
@@ -948,5 +1016,68 @@ async fn build_cache_state_on_oss_retires_replaced_seeds() -> Result<()> {
     assert!(state.retired.contains("vol_seed_a"));
     repository.forget_retired_build_cache("vol_seed_a").await?;
     assert!(repository.get_build_cache_state().await?.retired.is_empty());
+    Ok(())
+}
+
+/// The managed-layer collection pass also sweeps provisional `staging-layers/`
+/// uploads older than the grace period, leaving recent uploads and never
+/// exposing a provisional key as a managed layer.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn snapshot_oss_staging_sweep_collects_only_old_provisional_uploads() -> Result<()> {
+    use std::time::Duration;
+
+    use agentenv::maintenance::behavior_table::NoLiveSandboxesUnderTest;
+    use agentenv::maintenance::{
+        collect_managed_layers, ManagedLayerCollectMode, ManagedLayerCollectRequest,
+    };
+
+    let fixture = MinioFixture::start().await?;
+    ensure_test_config()?;
+    let workspace = TempDir::new()?;
+    let prefix = "snapshots/e2e-staging-sweep";
+    let oss = test_oss_config(&fixture, prefix);
+    let (repository, _) = OssBackend::new_with_publish_compression(
+        &oss,
+        workspace.path().join("cache"),
+        &SnapshotPublishCompressionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    )?
+    .into_parts();
+
+    repository
+        .put_managed_layer_object("staging-layers/old-upload", b"old")
+        .await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    repository
+        .put_managed_layer_object("staging-layers/recent-upload", b"recent")
+        .await?;
+    assert!(repository.list_managed_layers().await?.is_empty());
+
+    let request = ManagedLayerCollectRequest {
+        mode: ManagedLayerCollectMode::Report,
+        grace: Duration::from_secs(2),
+        report_token: None,
+    };
+    collect_managed_layers(repository.as_ref(), &NoLiveSandboxesUnderTest, &request)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    let remaining = repository.list_staging_layers().await?;
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert!(remaining[0].key.contains("recent-upload"));
+    assert!(
+        !fixture
+            .object_exists(&format!("{prefix}/staging-layers/old-upload"))
+            .await?
+    );
+    assert!(
+        fixture
+            .object_exists(&format!("{prefix}/staging-layers/recent-upload"))
+            .await?
+    );
+    assert!(repository.list_managed_layers().await?.is_empty());
     Ok(())
 }

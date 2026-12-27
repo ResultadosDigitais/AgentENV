@@ -20,7 +20,8 @@ use crate::cfg::SnapshotImageStoragePolicy;
 use crate::overlaybd::OverlaybdCompactOutput;
 use crate::repository::backends::common::write_dense_overlaybd_layer_to_file;
 use crate::repository::{
-    BlobBody, BlobKey, LayerRole, Repository, RepositoryError, RepositoryResult, SnapshotFile,
+    BlobBody, BlobKey, LayerDigestExpectation, LayerRole, Repository, RepositoryError,
+    RepositoryResult, SnapshotFile,
 };
 use crate::snapshot::SandboxSnapshotManifest;
 
@@ -53,28 +54,99 @@ pub(crate) async fn store_snapshot<R>(
 where
     R: Repository + ?Sized,
 {
-    let mut store = LayerStore::new(repository);
-    match store.store_snapshot(metadata, manifest).await {
-        Ok((rootfs_layers, memory_layers, attached_drives)) => Ok(StoredSnapshot {
-            rootfs_layers,
-            memory_layers,
-            attached_drives,
-            disk_publications: store.disk_publications,
-            local_layers: store.local_layers,
-            bytes_uploaded: store.bytes_uploaded,
-            layers_uploaded: store.layers_uploaded,
-            layers_reused: store.layers_reused,
-            reused_digests: store.reused_digests,
-        }),
+    let mut disk_store = LayerStore::new(repository);
+    let mut memory_store = LayerStore::new(repository);
+    let result = store_snapshot_parts(
+        repository,
+        &mut disk_store,
+        &mut memory_store,
+        metadata,
+        manifest,
+    )
+    .await;
+    match result {
+        Ok((rootfs_layers, memory_layers, attached_drives)) => {
+            let mut local_layers = disk_store.local_layers;
+            local_layers.extend(memory_store.local_layers);
+            let mut reused_digests = disk_store.reused_digests;
+            reused_digests.extend(memory_store.reused_digests);
+            Ok(StoredSnapshot {
+                rootfs_layers,
+                memory_layers,
+                attached_drives,
+                disk_publications: disk_store.disk_publications,
+                local_layers,
+                bytes_uploaded: disk_store.bytes_uploaded + memory_store.bytes_uploaded,
+                layers_uploaded: disk_store.layers_uploaded + memory_store.layers_uploaded,
+                layers_reused: disk_store.layers_reused + memory_store.layers_reused,
+                reused_digests,
+            })
+        }
         Err(error) => {
             if let Err(cleanup) =
-                delete_snapshot(repository, &metadata.id, &store.disk_publications).await
+                delete_snapshot(repository, &metadata.id, &disk_store.disk_publications).await
             {
                 warn!(snapshot_id = %metadata.id, error = %cleanup, "failed to roll back snapshot files after store failure");
             }
             Err(error)
         }
     }
+}
+
+/// Stores disk layers (rootfs and attached drives) and memory layers in
+/// parallel. An error in one leg drops the other future, cancelling its
+/// in-flight uploads; the caller removes the snapshot files and any partial
+/// publication.
+async fn store_snapshot_parts<R>(
+    repository: &R,
+    disk_store: &mut LayerStore<'_, R>,
+    memory_store: &mut LayerStore<'_, R>,
+    metadata: &SnapshotPublishMetadata,
+    manifest: &SandboxSnapshotManifest,
+) -> RepositoryResult<(
+    Vec<OverlaybdLayerRef>,
+    Vec<ManagedLayer>,
+    Vec<CommittedAttachedDrive>,
+)>
+where
+    R: Repository + ?Sized,
+{
+    validate_image_configs(manifest)?;
+    let disk_future = disk_store.store_disk_snapshot(metadata, manifest);
+    let memory_future = memory_store.store_memory_layers(&manifest.memory.image_config_path);
+    let ((rootfs_layers, attached_drives), memory_layers) =
+        tokio::try_join!(disk_future, memory_future)?;
+
+    let id = &metadata.id;
+    let vm_state_size = tokio::fs::metadata(&manifest.vm_state.path)
+        .await
+        .map_err(|error| {
+            RepositoryError::backend(
+                format!(
+                    "read vm state metadata '{}'",
+                    manifest.vm_state.path.display()
+                ),
+                error,
+            )
+        })?
+        .len();
+    repository
+        .put_blob(
+            &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
+            BlobBody::File(&manifest.vm_state.path),
+        )
+        .await?;
+    let manifest_bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|error| RepositoryError::backend("serialize firecracker manifest", error))?;
+    disk_store.bytes_uploaded += vm_state_size + manifest_bytes.len() as u64;
+    repository
+        .put_blob(
+            &BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest),
+            BlobBody::Bytes(manifest_bytes),
+        )
+        .await?;
+
+    Ok((rootfs_layers, memory_layers, attached_drives))
 }
 
 /// Removes one snapshot's files and, best-effort, its source-registry
@@ -167,17 +239,13 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         }
     }
 
-    async fn store_snapshot(
+    /// Stores the rootfs and every attached drive of one snapshot.
+    async fn store_disk_snapshot(
         &mut self,
         metadata: &SnapshotPublishMetadata,
         manifest: &SandboxSnapshotManifest,
-    ) -> RepositoryResult<(
-        Vec<OverlaybdLayerRef>,
-        Vec<ManagedLayer>,
-        Vec<CommittedAttachedDrive>,
-    )> {
+    ) -> RepositoryResult<(Vec<OverlaybdLayerRef>, Vec<CommittedAttachedDrive>)> {
         let id = &metadata.id;
-        validate_image_configs(manifest)?;
         let exporter = matches!(
             self.image_storage,
             SnapshotImageStoragePolicy::SourceRegistry
@@ -194,37 +262,6 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                 DiskImageSubject::Rootfs,
                 &manifest.rootfs.image_config_path,
                 Some(rootfs_config),
-            )
-            .await?;
-        let memory_layers = self
-            .store_memory_layers(&manifest.memory.image_config_path)
-            .await?;
-
-        let vm_state_size = tokio::fs::metadata(&manifest.vm_state.path)
-            .await
-            .map_err(|error| {
-                RepositoryError::backend(
-                    format!(
-                        "read vm state metadata '{}'",
-                        manifest.vm_state.path.display()
-                    ),
-                    error,
-                )
-            })?
-            .len();
-        self.repository
-            .put_blob(
-                &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
-                BlobBody::File(&manifest.vm_state.path),
-            )
-            .await?;
-        let manifest_bytes = serde_json::to_vec_pretty(manifest)
-            .map_err(|error| RepositoryError::backend("serialize firecracker manifest", error))?;
-        self.bytes_uploaded += vm_state_size + manifest_bytes.len() as u64;
-        self.repository
-            .put_blob(
-                &BlobKey::Snapshot(id.clone(), SnapshotFile::FirecrackerManifest),
-                BlobBody::Bytes(manifest_bytes),
             )
             .await?;
 
@@ -256,7 +293,7 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                 sub_path: drive.sub_path.clone(),
             });
         }
-        Ok((rootfs_layers, memory_layers, attached_drives))
+        Ok((rootfs_layers, attached_drives))
     }
 
     /// Publishes a disk image to its source registry when the policy asks
@@ -321,8 +358,15 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
             if !layer.file.is_empty() {
                 let layer_path = Path::new(&layer.file);
                 let managed = if !layer.digest.is_empty() && layer.size > 0 {
-                    self.store_layer(layer_path, Some((&layer.digest, layer.size)), role)
-                        .await?
+                    self.store_layer(
+                        layer_path,
+                        LayerDigestExpectation::Known(crate::digest::FileDigest {
+                            size: layer.size,
+                            sha256: layer.digest.clone(),
+                        }),
+                        role,
+                    )
+                    .await?
                 } else if allow_descriptorless
                     || crate::image::local_layer::rootfs_layer_is_runtime_generated_delta(
                         layer_path,
@@ -367,14 +411,18 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
     }
 
     /// Stores every local memory lower. Remote lowers must already be layers
-    /// of this repository.
+    /// of this repository. A pending capture digest lets the upload start
+    /// before the digest is ready; the local config is completed with the
+    /// resolved descriptor before this returns.
     async fn store_memory_layers(
         &mut self,
         image_config_path: &Path,
     ) -> RepositoryResult<Vec<ManagedLayer>> {
-        let image_config = load_image_config(image_config_path, "mem image config")?;
-        let mut layers = Vec::with_capacity(image_config.lowers.len());
-        for (index, layer) in image_config.lowers.into_iter().enumerate() {
+        let mut image_config = load_image_config(image_config_path, "mem image config")?;
+        let lowers = image_config.lowers.clone();
+        let mut layers = Vec::with_capacity(lowers.len());
+        let mut config_changed = false;
+        for (index, layer) in lowers.into_iter().enumerate() {
             if layer.file.is_empty() {
                 let repo_blob_url = layer
                     .effective_repo_blob_url(&image_config.repo_blob_url)
@@ -396,13 +444,95 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                     }
                 }
             }
-            let layer_path = Path::new(&layer.file);
-            let descriptor = (!layer.digest.is_empty() && layer.size > 0)
-                .then_some((&*layer.digest, layer.size));
-            layers.push(
-                self.store_layer(layer_path, descriptor, LayerRole::Memory)
-                    .await?,
-            );
+            let layer_path_buf = std::path::PathBuf::from(&layer.file);
+            let layer_path = layer_path_buf.as_path();
+            let known =
+                (!layer.digest.is_empty() && layer.size > 0).then(|| crate::digest::FileDigest {
+                    size: layer.size,
+                    sha256: layer.digest.clone(),
+                });
+            let pending_marker = layer.digest.is_empty() && layer.size > 0;
+            let mut pending_guard = None;
+            let expectation = if let Some(descriptor) = known {
+                LayerDigestExpectation::Known(descriptor)
+            } else if pending_marker {
+                match crate::snapshot::pending_capture::take_pending_capture_digest(layer_path) {
+                    Some(digest) => {
+                        pending_guard =
+                            Some(crate::digest::PendingDigestGuard::new(digest.clone()));
+                        LayerDigestExpectation::Pending {
+                            digest,
+                            size: Some(layer.size),
+                            expected: None,
+                        }
+                    }
+                    None => LayerDigestExpectation::Unknown,
+                }
+            } else {
+                LayerDigestExpectation::Unknown
+            };
+            let stored_layer = self
+                .store_layer(layer_path, expectation, LayerRole::Memory)
+                .await?;
+            if pending_marker {
+                let raw_descriptor = match pending_guard {
+                    Some(guard) => {
+                        let descriptor = guard.pending().resolve().await.map_err(|error| {
+                            RepositoryError::backend(
+                                format!(
+                                    "await capture digest for memory layer '{}'",
+                                    layer_path.display()
+                                ),
+                                error,
+                            )
+                        })?;
+                        drop(guard.disarm());
+                        descriptor
+                    }
+                    None => {
+                        if matches!(self.compression, OverlaybdCompactOutput::Raw) {
+                            crate::digest::FileDigest {
+                                size: stored_layer.size,
+                                sha256: stored_layer.digest.clone(),
+                            }
+                        } else {
+                            let path_for_hash = layer_path_buf.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::digest::FileDigest::describe_blocking(&path_for_hash)
+                            })
+                            .await
+                            .map_err(|error| {
+                                RepositoryError::backend("join memory layer digest task", error)
+                            })?
+                            .map_err(|error| {
+                                RepositoryError::backend(
+                                    format!("describe memory layer '{}'", layer_path.display()),
+                                    error,
+                                )
+                            })?
+                        }
+                    }
+                };
+                image_config.lowers[index].digest = raw_descriptor.sha256;
+                image_config.lowers[index].size = raw_descriptor.size;
+                config_changed = true;
+            }
+            layers.push(stored_layer);
+        }
+        if config_changed {
+            crate::snapshot::pending_capture::write_mem_image_config(
+                image_config_path,
+                &image_config,
+            )
+            .map_err(|error| {
+                RepositoryError::backend(
+                    format!(
+                        "write completed mem image config '{}'",
+                        image_config_path.display()
+                    ),
+                    error,
+                )
+            })?;
         }
         Ok(layers)
     }
@@ -414,7 +544,9 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
     ) -> RepositoryResult<ManagedLayer> {
         let canonical = canonicalize(source)?;
         if !dense_export::should_dense_export_layer(&canonical) {
-            return self.store_layer(&canonical, None, role).await;
+            return self
+                .store_layer(&canonical, LayerDigestExpectation::Unknown, role)
+                .await;
         }
         let file = layer_file_id(&canonical, LayerExport::Dense)?;
         if let Some(layer) = self.reuse_published(&file, role).await? {
@@ -436,7 +568,10 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         let mut upload = prepare_layer_upload_with(
             dense_temp.path(),
             self.compression,
-            Some((&descriptor.digest, descriptor.size)),
+            LayerDigestExpectation::Known(crate::digest::FileDigest {
+                size: descriptor.size,
+                sha256: descriptor.digest.clone(),
+            }),
             || self.repository.staging_file(),
         )
         .await?;
@@ -447,52 +582,37 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         Ok(layer)
     }
 
-    /// Stores one local layer. A `descriptor` from the capture side is
-    /// trusted after a cheap size check; otherwise the file is hashed.
+    /// Stores one local layer. A capture-side descriptor (known or pending) is
+    /// trusted after a cheap size check and the upload does not hash the file
+    /// again; without a descriptor the repository hashes while uploading.
     async fn store_layer(
         &mut self,
         source: &Path,
-        descriptor: Option<(&str, u64)>,
+        expectation: LayerDigestExpectation,
         role: LayerRole,
     ) -> RepositoryResult<ManagedLayer> {
         let canonical = canonicalize(source)?;
-        if let Some((digest, size)) = descriptor {
-            let source_size = std::fs::metadata(&canonical)
-                .map_err(|error| {
-                    RepositoryError::backend(
-                        format!("read managed layer metadata '{}'", canonical.display()),
-                        error,
-                    )
-                })?
-                .len();
-            if source_size != size {
-                return Err(RepositoryError::Backend {
-                    message: format!(
-                        "managed layer descriptor size mismatch for '{}': descriptor says {}, file has {}",
-                        canonical.display(),
-                        size,
-                        source_size
-                    ),
-                    source: None,
-                });
-            }
+        if let Some(expected_size) = expectation.expected_size() {
+            crate::repository::validate_layer_file_size(&canonical, expected_size)?;
+        }
+        if let Some(descriptor) = expectation.known_descriptor() {
             // Only in raw mode does the stored bytes' digest equal the capture
             // descriptor: with publish compression the prepared digest differs,
             // so a raw-digest hit must never be read as "already stored". The
             // compressed duplicate is caught after preparation instead.
             if matches!(self.compression, OverlaybdCompactOutput::Raw)
-                && self.layer_is_present(digest, role).await?
+                && self.layer_is_present(&descriptor.sha256, role).await?
             {
                 self.layers_reused += 1;
-                self.reused_digests.push(digest.to_string());
+                self.reused_digests.push(descriptor.sha256.clone());
                 debug!(
-                    digest = %digest,
+                    digest = %descriptor.sha256,
                     role = ?role,
                     "reusing managed layer already stored in the repository"
                 );
                 return Ok(ManagedLayer {
-                    digest: digest.to_string(),
-                    size,
+                    digest: descriptor.sha256.clone(),
+                    size: descriptor.size,
                     uuid: None,
                 });
             }
@@ -503,7 +623,7 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         }
         // Recontainerizing changes the bytes, so `prepare_layer_upload_with`
         // re-hashes its output instead of trusting the descriptor.
-        let upload = prepare_layer_upload_with(&canonical, self.compression, descriptor, || {
+        let upload = prepare_layer_upload_with(&canonical, self.compression, expectation, || {
             self.repository.staging_file()
         })
         .await?;
@@ -548,40 +668,64 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
     /// recontainerized) bytes.
     async fn put_prepared(
         &mut self,
-        upload: PreparedLayerUpload,
+        mut upload: PreparedLayerUpload,
         uuid: Option<String>,
         role: LayerRole,
     ) -> RepositoryResult<ManagedLayer> {
-        let layer = ManagedLayer {
-            digest: upload.digest().to_string(),
-            size: upload.size(),
-            uuid,
-        };
-        let key = BlobKey::Layer {
-            digest: layer.digest.clone(),
-            role,
-        };
+        let expected = upload.descriptor();
         // The prepared digest may already exist even though the raw digest did
         // not: two raw layers can compress to identical zfile bytes, and a
         // paused generation republished under a new snapshot id reuses every
         // layer. Skip the upload, count it as reused, and keep the prepared
         // file so post-commit P2P publication can still copy it.
-        if self.layer_is_present(&layer.digest, role).await? {
+        if let Some(descriptor) = expected.as_ref() {
+            if self.layer_is_present(&descriptor.sha256, role).await? {
+                self.layers_reused += 1;
+                self.reused_digests.push(descriptor.sha256.clone());
+                debug!(
+                    digest = %descriptor.sha256,
+                    role = ?role,
+                    "reusing prepared managed layer already stored in the repository"
+                );
+                self.local_layers.push(upload);
+                return Ok(ManagedLayer {
+                    digest: descriptor.sha256.clone(),
+                    size: descriptor.size,
+                    uuid,
+                });
+            }
+        }
+        let expectation = upload.expectation();
+        let stored = self
+            .repository
+            .put_layer_file(role, upload.path(), expectation)
+            .await?;
+        if let Some(descriptor) = expected.as_ref() {
+            crate::repository::validate_expected_layer_descriptor(
+                upload.path(),
+                &stored.digest,
+                &descriptor.sha256,
+                descriptor.size,
+            )?;
+        }
+        upload.set_descriptor(stored.digest.clone());
+        let layer = ManagedLayer {
+            digest: stored.digest.sha256.clone(),
+            size: stored.digest.size,
+            uuid,
+        };
+        if stored.reused {
             self.layers_reused += 1;
             self.reused_digests.push(layer.digest.clone());
             debug!(
                 digest = %layer.digest,
                 role = ?role,
-                "reusing prepared managed layer already stored in the repository"
+                "reusing managed layer already stored in the repository"
             );
-            self.local_layers.push(upload);
-            return Ok(layer);
+        } else {
+            self.bytes_uploaded += layer.size;
+            self.layers_uploaded += 1;
         }
-        self.repository
-            .put_blob(&key, BlobBody::File(upload.path()))
-            .await?;
-        self.bytes_uploaded += layer.size;
-        self.layers_uploaded += 1;
         self.local_layers.push(upload);
         Ok(layer)
     }
@@ -873,3 +1017,215 @@ mod tests {
 
 #[cfg(test)]
 mod posix_tests;
+
+#[cfg(test)]
+mod concurrency_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use overlaybd::backend::local::LocalFile;
+    use overlaybd::index_file::LSMTFile;
+    use overlaybd::virtual_file::VirtualFile;
+    use tempfile::NamedTempFile;
+    use tokio::sync::{Barrier, Notify};
+
+    use super::*;
+    use crate::repository::backends::PosixFsRepository;
+    use crate::repository::{BlobBody, BlobKey, PublishPolicy, RepositoryResult};
+    use crate::snapshot::mock::write_mock_built_artifacts;
+    use crate::snapshot::SnapshotId;
+
+    struct CoordinatedRepository {
+        inner: PosixFsRepository,
+        barrier: Arc<Barrier>,
+        fail_memory: bool,
+        rootfs_started: Notify,
+        roles_started: Mutex<Vec<LayerRole>>,
+        rootfs_dropped: AtomicBool,
+        cleanup_calls: AtomicUsize,
+    }
+
+    impl CoordinatedRepository {
+        fn new(inner: PosixFsRepository, fail_memory: bool) -> Self {
+            Self {
+                inner,
+                barrier: Arc::new(Barrier::new(2)),
+                fail_memory,
+                rootfs_started: Notify::new(),
+                roles_started: Mutex::new(Vec::new()),
+                rootfs_dropped: AtomicBool::new(false),
+                cleanup_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    struct DropFlag<'a>(&'a AtomicBool);
+
+    impl Drop for DropFlag<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl Repository for CoordinatedRepository {
+        fn publish_policy(&self) -> PublishPolicy {
+            self.inner.publish_policy()
+        }
+
+        fn managed_layers_repo_blob_url(&self) -> Option<String> {
+            self.inner.managed_layers_repo_blob_url()
+        }
+
+        async fn put_blob(&self, key: &BlobKey, body: BlobBody<'_>) -> RepositoryResult<()> {
+            self.inner.put_blob(key, body).await
+        }
+
+        async fn has_blob(&self, key: &BlobKey) -> RepositoryResult<bool> {
+            self.inner.has_blob(key).await
+        }
+
+        fn staging_file(&self) -> RepositoryResult<NamedTempFile> {
+            self.inner.staging_file()
+        }
+
+        async fn delete_snapshot_blobs(&self, id: &SnapshotId) -> RepositoryResult<()> {
+            self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete_snapshot_blobs(id).await
+        }
+
+        async fn put_layer_file(
+            &self,
+            role: LayerRole,
+            source: &Path,
+            expected: LayerDigestExpectation,
+        ) -> RepositoryResult<crate::repository::StoredLayerFile> {
+            self.roles_started.lock().unwrap().push(role);
+            if self.fail_memory && role == LayerRole::Rootfs {
+                let _drop_flag = DropFlag(&self.rootfs_dropped);
+                self.rootfs_started.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!("pending future never completes");
+            }
+            if self.fail_memory && role == LayerRole::Memory {
+                self.rootfs_started.notified().await;
+                return Err(RepositoryError::backend(
+                    "injected memory upload failure",
+                    anyhow::anyhow!("injected memory upload failure"),
+                ));
+            }
+            self.barrier.wait().await;
+            self.inner.put_layer_file(role, source, expected).await
+        }
+    }
+
+    fn metadata(id: &SnapshotId) -> SnapshotPublishMetadata {
+        SnapshotPublishMetadata {
+            id: id.clone(),
+            ..SnapshotPublishMetadata::mock()
+        }
+    }
+
+    async fn write_real_layers(root: &Path) -> SandboxSnapshotManifest {
+        std::fs::create_dir_all(root).expect("create local dir");
+        let (_, _, manifest) = write_mock_built_artifacts(root).expect("mock built artifacts");
+        for (name, byte) in [("rootfs-raw.commit", 0x11u8), ("mem-raw.commit", 0x22u8)] {
+            let path = root.join(name);
+            let data = Arc::new(LocalFile::new(&path).expect("create layer data"));
+            let layer = LSMTFile::create(data, None, 2 * 4096, true)
+                .await
+                .expect("create layer");
+            layer.write_at(0, &[byte; 4096]).await.expect("write page");
+            layer.close_seal().await.expect("seal layer");
+        }
+        let rootfs = root.join("rootfs-raw.commit");
+        let memory = root.join("mem-raw.commit");
+        let rootfs_descriptor = crate::digest::FileDigest::describe_blocking(&rootfs).unwrap();
+        let memory_descriptor = crate::digest::FileDigest::describe_blocking(&memory).unwrap();
+        std::fs::write(
+            &manifest.rootfs.image_config_path,
+            serde_json::to_vec(&serde_json::json!({
+                "lowers": [{
+                    "file": rootfs.display().to_string(),
+                    "digest": rootfs_descriptor.sha256,
+                    "size": rootfs_descriptor.size,
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &manifest.memory.image_config_path,
+            serde_json::to_vec(&serde_json::json!({
+                "lowers": [{
+                    "file": memory.display().to_string(),
+                    "digest": memory_descriptor.sha256,
+                    "size": memory_descriptor.size,
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        manifest
+    }
+
+    #[tokio::test]
+    async fn store_snapshot_runs_disk_and_memory_uploads_in_parallel() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let repository = CoordinatedRepository::new(
+            PosixFsRepository::new(tempdir.path().join("repository")),
+            false,
+        );
+        let manifest = write_real_layers(&tempdir.path().join("local")).await;
+
+        let built = tokio::time::timeout(
+            Duration::from_secs(10),
+            store_snapshot(&repository, &metadata(&SnapshotId::generate()), &manifest),
+        )
+        .await
+        .expect("disk and memory legs must enter upload concurrently")
+        .expect("store snapshot");
+
+        assert_eq!(built.rootfs_layers.len(), 1);
+        assert_eq!(built.memory_layers.len(), 1);
+        let roles = repository.roles_started.lock().unwrap().clone();
+        assert!(roles.contains(&LayerRole::Rootfs), "{roles:?}");
+        assert!(roles.contains(&LayerRole::Memory), "{roles:?}");
+    }
+
+    #[tokio::test]
+    async fn store_snapshot_error_in_memory_cancels_disk_leg_and_cleans_snapshot() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let repository = CoordinatedRepository::new(
+            PosixFsRepository::new(tempdir.path().join("repository")),
+            true,
+        );
+        let manifest = write_real_layers(&tempdir.path().join("local")).await;
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            store_snapshot(&repository, &metadata(&SnapshotId::generate()), &manifest),
+        )
+        .await
+        .expect("an error in one leg must return promptly")
+        .expect_err("memory leg fails");
+        assert!(
+            error.to_string().contains("injected memory upload failure"),
+            "{error:?}"
+        );
+        assert!(
+            repository.rootfs_dropped.load(Ordering::SeqCst),
+            "the disk leg future must be cancelled when the memory leg fails"
+        );
+        assert_eq!(
+            repository.cleanup_calls.load(Ordering::SeqCst),
+            1,
+            "snapshot files must be rolled back on failure"
+        );
+        let roles = repository.roles_started.lock().unwrap().clone();
+        assert!(roles.contains(&LayerRole::Rootfs), "{roles:?}");
+        assert!(roles.contains(&LayerRole::Memory), "{roles:?}");
+    }
+}

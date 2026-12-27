@@ -12,6 +12,8 @@ use tracing::{info, warn};
 
 use crate::cfg::AppConfig;
 
+pub use crate::deps::write_generated_overlaybd_global_configs;
+
 /// Provision runtime dependencies into the configured deps path.
 pub async fn ensure_dependencies(config: &AppConfig) -> Result<()> {
     let deps_path = config.deps_path.clone();

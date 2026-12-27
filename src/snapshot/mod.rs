@@ -6,6 +6,7 @@ mod manager;
 #[doc(hidden)]
 pub mod mock;
 pub(crate) mod p2p;
+pub(crate) mod pending_capture;
 pub(crate) mod publish;
 mod published_layers;
 pub(crate) mod recontainerize;

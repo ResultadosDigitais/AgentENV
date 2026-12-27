@@ -12,12 +12,15 @@ use object_store_operator::{
 };
 use opendal::{Error as OpenDalError, ErrorKind as OpenDalErrorKind, Operator};
 use overlaybd::backend::oss::upload_file_streaming;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
+use crate::digest::{FileDigest, SequentialSha256, DIGEST_BUFFER_SIZE};
 use crate::prometheus::MetricGuard;
+use crate::repository::staging_layer_key;
+use crate::repository::{BlobKey, RepositoryError, RepositoryResult};
 
 /// Multipart part size for streaming file uploads. S3/OSS caps a multipart
 /// upload at 10,000 parts, so this bounds the largest uploadable object
@@ -290,6 +293,66 @@ impl OssClient {
             self.operator_config.bucket,
             self.unwired_full_key(key)
         )
+    }
+
+    /// Test entry point: runs the full staging, digest, copy and cleanup flow
+    /// on a caller-provided reader against this client's operator.
+    #[cfg(test)]
+    pub(crate) async fn put_layer_file_from_reader<R>(
+        &self,
+        reader: R,
+        artifact: OssUploadArtifact,
+        expected: Option<(&str, u64)>,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<(FileDigest, bool)>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let token = uuid::Uuid::now_v7().to_string();
+        let staging_key = staging_layer_key(&token);
+        let staging_key_for_upload = self.full_key(&staging_key);
+        let upload = async move {
+            let current = self
+                .ensure_fresh_operator(&self.operator_config, &self.cached_operator)
+                .await
+                .map_err(|error| RepositoryError::backend("build oss operator", error))?;
+            match expected {
+                Some((digest, size)) => {
+                    let streamed = upload_reader_stream(
+                        current.operator(),
+                        &staging_key_for_upload,
+                        reader,
+                        part_size,
+                        concurrency,
+                    )
+                    .await
+                    .map_err(|error| RepositoryError::backend("upload layer staging", error))?;
+                    if streamed != size {
+                        return Err(RepositoryError::Backend {
+                            message: format!(
+                                "managed layer descriptor size mismatch: descriptor says {size}, upload has {streamed}"
+                            ),
+                            source: None,
+                        });
+                    }
+                    Ok(FileDigest {
+                        size,
+                        sha256: digest.to_owned(),
+                    })
+                }
+                None => upload_reader_with_digest_off_executor(
+                    current.operator(),
+                    &staging_key_for_upload,
+                    reader,
+                    part_size,
+                    concurrency,
+                )
+                .await
+                .map_err(|error| RepositoryError::backend("upload layer staging", error)),
+            }
+        };
+        self.put_staged_layer(staging_key, upload, artifact).await
     }
 
     /// Read a small object entirely into memory.
@@ -712,6 +775,361 @@ impl OssClient {
         }
     }
 
+    /// Stores one local layer file through a provisional `staging-layers/` key.
+    ///
+    /// The file is streamed once: the bytes are sent while the SHA-256 is
+    /// computed, so the upload starts before the digest finishes. The provisional
+    /// object is then promoted to `managed-layers/<digest>` by a copy and
+    /// removed. When the layer already exists (before the upload, or once the
+    /// digest is known) the promotion is cancelled and the layer is reported
+    /// reused. Any failure, digest mismatch or cancellation removes the
+    /// provisional object.
+    pub(crate) async fn put_layer_file(
+        &self,
+        source: &Path,
+        artifact: OssUploadArtifact,
+        expected: crate::repository::LayerDigestExpectation,
+    ) -> RepositoryResult<(FileDigest, bool)> {
+        self.put_layer_file_with(source, artifact, expected, CHUNK_SIZE, UPLOAD_CONCURRENCY)
+            .await
+    }
+
+    async fn put_layer_file_with(
+        &self,
+        source: &Path,
+        artifact: OssUploadArtifact,
+        expected: crate::repository::LayerDigestExpectation,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<(FileDigest, bool)> {
+        let mut metric = MetricGuard::operation_artifact(
+            OSS_OPERATION_DURATION,
+            "put_layer_file",
+            artifact.as_str(),
+        );
+        let result = self
+            .put_layer_file_inner(source, artifact, expected, part_size, concurrency)
+            .await;
+        metric.finish(&result);
+        if let Ok((digest, reused)) = &result {
+            info!(
+                source = %source.display(),
+                digest = %digest.sha256,
+                size_bytes = digest.size,
+                reused,
+                artifact = artifact.as_str(),
+                "oss managed layer file stored"
+            );
+        }
+        result
+    }
+
+    async fn put_layer_file_inner(
+        &self,
+        source: &Path,
+        artifact: OssUploadArtifact,
+        expectation: crate::repository::LayerDigestExpectation,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<(FileDigest, bool)> {
+        // The capture descriptor already gives the file size; check it before
+        // reading a byte, and cancel when the final layer is already stored.
+        if let Some(expected_size) = expectation.expected_size() {
+            crate::repository::validate_layer_file_size(source, expected_size)?;
+        }
+        if let Some(descriptor) = expectation.known_descriptor() {
+            if crate::digest::is_sha256_digest(&descriptor.sha256) {
+                let final_key = managed_layer_key(&descriptor.sha256);
+                let exists = self.exists(&final_key).await.map_err(|error| {
+                    RepositoryError::backend(format!("check managed layer '{final_key}'"), error)
+                })?;
+                if exists {
+                    return Ok((descriptor.clone(), true));
+                }
+            }
+        }
+        let token = uuid::Uuid::now_v7().to_string();
+        let staging_key = staging_layer_key(&token);
+        match expectation {
+            crate::repository::LayerDigestExpectation::Known(descriptor) => {
+                let upload = self.upload_source_to_staging_stream(
+                    source,
+                    &staging_key,
+                    Some(descriptor.size),
+                    part_size,
+                    concurrency,
+                );
+                let upload = async move {
+                    let _streamed = upload.await?;
+                    Ok(descriptor)
+                };
+                self.put_staged_layer(staging_key.clone(), upload, artifact)
+                    .await
+            }
+            crate::repository::LayerDigestExpectation::Pending {
+                digest,
+                size,
+                expected,
+            } => {
+                let upload = self.upload_source_to_staging_stream(
+                    source,
+                    &staging_key,
+                    size,
+                    part_size,
+                    concurrency,
+                );
+                let source_path = source.to_path_buf();
+                let upload = async move {
+                    let streamed = upload.await?;
+                    if let Some(expected_size) = size {
+                        if streamed != expected_size {
+                            return Err(RepositoryError::Backend {
+                                message: format!(
+                                    "managed layer descriptor size mismatch for '{}': descriptor says {}, upload has {}",
+                                    source_path.display(),
+                                    expected_size,
+                                    streamed
+                                ),
+                                source: None,
+                            });
+                        }
+                    }
+                    // Promotion waits for the capture digest; the bytes were
+                    // already streamed into the provisional key meanwhile.
+                    let descriptor = digest.resolve().await.map_err(|error| {
+                        RepositoryError::backend(
+                            format!("await capture digest for layer '{}'", source_path.display()),
+                            error,
+                        )
+                    })?;
+                    if let Some(expected_size) = size {
+                        if descriptor.size != expected_size {
+                            return Err(RepositoryError::Backend {
+                                message: format!(
+                                    "managed layer descriptor size mismatch for '{}': descriptor says {}, upload has {}",
+                                    source_path.display(),
+                                    expected_size,
+                                    descriptor.size
+                                ),
+                                source: None,
+                            });
+                        }
+                    }
+                    if let Some(expected) = expected {
+                        crate::repository::validate_expected_layer_descriptor(
+                            &source_path,
+                            &descriptor,
+                            &expected.sha256,
+                            expected.size,
+                        )?;
+                    }
+                    Ok(descriptor)
+                };
+                self.put_staged_layer(staging_key.clone(), upload, artifact)
+                    .await
+            }
+            crate::repository::LayerDigestExpectation::Unknown => {
+                let upload = self.upload_source_to_staging_digest(
+                    source,
+                    &staging_key,
+                    part_size,
+                    concurrency,
+                );
+                self.put_staged_layer(staging_key.clone(), upload, artifact)
+                    .await
+            }
+        }
+    }
+
+    /// Streams `source` into `staging_key` at network speed, without hashing.
+    async fn upload_source_to_staging_stream(
+        &self,
+        source: &Path,
+        staging_key: &str,
+        expected_size: Option<u64>,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<u64> {
+        let staging_key = self.full_key(staging_key);
+        let source = source.to_path_buf();
+        let source_for_error = source.clone();
+        self.run_with_operator(|operator| {
+            let staging_key = staging_key.clone();
+            let source = source.clone();
+            async move {
+                let file = tokio::fs::File::open(&source).await.map_err(|error| {
+                    OpenDalError::new(OpenDalErrorKind::Unexpected, "open oss upload source file")
+                        .set_source(error)
+                })?;
+                let streamed =
+                    upload_reader_stream(&operator, &staging_key, file, part_size, concurrency)
+                        .await?;
+                if let Some(expected_size) = expected_size {
+                    if streamed != expected_size {
+                        return Err(OpenDalError::new(
+                            OpenDalErrorKind::Unexpected,
+                            "layer upload size mismatch",
+                        )
+                        .set_source(std::io::Error::other(format!(
+                            "descriptor says {expected_size}, upload has {streamed}"
+                        ))));
+                    }
+                }
+                Ok(streamed)
+            }
+        })
+        .await
+        .map_err(|error| {
+            RepositoryError::backend(
+                format!("upload layer '{}'", source_for_error.display()),
+                error,
+            )
+        })
+    }
+
+    /// Streams `source` into `staging_key`, hashing the bytes on a blocking
+    /// thread while they are sent.
+    async fn upload_source_to_staging_digest(
+        &self,
+        source: &Path,
+        staging_key: &str,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<FileDigest> {
+        crate::digest::record_hash_computation_for(source);
+        let staging_key = self.full_key(staging_key);
+        let source = source.to_path_buf();
+        let source_for_error = source.clone();
+        self.run_with_operator(|operator| {
+            let staging_key = staging_key.clone();
+            let source = source.clone();
+            async move {
+                let file = tokio::fs::File::open(&source).await.map_err(|error| {
+                    OpenDalError::new(OpenDalErrorKind::Unexpected, "open oss upload source file")
+                        .set_source(error)
+                })?;
+                upload_reader_with_digest_off_executor(
+                    &operator,
+                    &staging_key,
+                    file,
+                    part_size,
+                    concurrency,
+                )
+                .await
+            }
+        })
+        .await
+        .map_err(|error| {
+            RepositoryError::backend(
+                format!("upload layer '{}'", source_for_error.display()),
+                error,
+            )
+        })
+    }
+
+    /// Promotes, reuses or discards one provisional upload and always removes
+    /// the provisional object.
+    async fn put_staged_layer(
+        &self,
+        staging_key: String,
+        upload: impl std::future::Future<Output = RepositoryResult<FileDigest>>,
+        artifact: OssUploadArtifact,
+    ) -> RepositoryResult<(FileDigest, bool)> {
+        // The guard covers cancellation: dropping this future before the explicit
+        // delete below spawns a best-effort delete of the provisional object.
+        let mut cleanup = StagingCleanup::new(self.clone(), staging_key.clone());
+        let outcome = match upload.await {
+            Ok(digest) => {
+                metrics::counter!(
+                    "agentenv_snapshot_oss_upload_bytes_total",
+                    "operation" => "put_layer_file",
+                    "artifact" => artifact.as_str(),
+                )
+                .increment(digest.size);
+                self.promote_staged_layer(&staging_key, digest).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = self.delete(&staging_key).await {
+            warn!(
+                key = %staging_key,
+                error = %error,
+                "failed to delete provisional layer upload"
+            );
+        }
+        cleanup.disarm();
+        outcome
+    }
+
+    async fn promote_staged_layer(
+        &self,
+        staging_key: &str,
+        digest: FileDigest,
+    ) -> RepositoryResult<(FileDigest, bool)> {
+        let final_key = managed_layer_key(&digest.sha256);
+        let exists = self.exists(&final_key).await.map_err(|error| {
+            RepositoryError::backend(format!("check managed layer '{final_key}'"), error)
+        })?;
+        if exists {
+            return Ok((digest, true));
+        }
+        self.copy_object(staging_key, &final_key)
+            .await
+            .map_err(|error| {
+                RepositoryError::backend(format!("promote staged layer to '{final_key}'"), error)
+            })?;
+        Ok((digest, false))
+    }
+
+    /// Copies one object inside the store. The native copy request is tried
+    /// first; a service that cannot copy falls back to streaming the source
+    /// object into the destination.
+    async fn copy_object(&self, from: &str, to: &str) -> Result<()> {
+        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "copy");
+        let result = self.copy_object_inner(from, to).await;
+        metric.finish(&result);
+        result
+    }
+
+    async fn copy_object_inner(&self, from: &str, to: &str) -> Result<()> {
+        let from_full = self.full_key(from);
+        let to_full = self.full_key(to);
+        let native = self
+            .run_with_operator(|operator| {
+                let from_full = from_full.clone();
+                let to_full = to_full.clone();
+                async move { operator.copy(&from_full, &to_full).await }
+            })
+            .await;
+        match native {
+            Ok(()) => Ok(()),
+            Err(native_error) => {
+                warn!(
+                    from = %from_full,
+                    to = %to_full,
+                    error = %native_error,
+                    "native object copy failed; falling back to streaming copy"
+                );
+                self.run_with_operator(|operator| {
+                    let from_full = from_full.clone();
+                    let to_full = to_full.clone();
+                    async move {
+                        stream_copy_object(
+                            &operator,
+                            &from_full,
+                            &to_full,
+                            CHUNK_SIZE,
+                            UPLOAD_CONCURRENCY,
+                        )
+                        .await
+                    }
+                })
+                .await
+                .with_context(|| format!("oss copy '{from}' to '{to}'"))
+            }
+        }
+    }
+
     /// Delete a single object. Idempotent – missing objects are not errors.
     pub(crate) async fn delete(&self, key: &str) -> Result<()> {
         self.run_with_key(key, |operator, key| async move {
@@ -929,6 +1347,176 @@ async fn write_bytes_to_operator(
     data: Bytes,
 ) -> opendal::Result<()> {
     operator.write(key, data).await.map(|_| ())
+}
+
+fn managed_layer_key(digest: &str) -> String {
+    format!("{}/{}", BlobKey::LAYERS_DIR, digest)
+}
+
+/// Streams `reader` into `key` at network speed, counting bytes without
+/// computing a digest.
+async fn upload_reader_stream<R>(
+    operator: &Operator,
+    key: &str,
+    mut reader: R,
+    part_size: usize,
+    concurrency: usize,
+) -> opendal::Result<u64>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut writer = operator
+        .writer_with(key)
+        .chunk(part_size)
+        .concurrent(concurrency)
+        .await?;
+    let mut buffer = vec![0u8; DIGEST_BUFFER_SIZE];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buffer).await.map_err(|error| {
+            OpenDalError::new(OpenDalErrorKind::Unexpected, "read oss upload source file")
+                .set_source(error)
+        })?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        writer
+            .write(Bytes::copy_from_slice(&buffer[..read]))
+            .await?;
+    }
+    writer.close().await?;
+    Ok(total)
+}
+
+/// Streams `reader` into `key`, computing the SHA-256 on a blocking thread
+/// while the bytes are sent. The hashing never runs on the async executor and
+/// overlaps the network upload instead of serializing with it.
+async fn upload_reader_with_digest_off_executor<R>(
+    operator: &Operator,
+    key: &str,
+    mut reader: R,
+    part_size: usize,
+    concurrency: usize,
+) -> opendal::Result<FileDigest>
+where
+    R: AsyncRead + Unpin + Send,
+{
+    let (hash_tx, mut hash_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let hash_task = tokio::task::spawn_blocking(move || -> opendal::Result<FileDigest> {
+        let mut digest = SequentialSha256::new();
+        while let Some(chunk) = hash_rx.blocking_recv() {
+            if !digest.update(&chunk) {
+                return Err(OpenDalError::new(
+                    OpenDalErrorKind::Unexpected,
+                    "layer upload digest became invalid",
+                ));
+            }
+        }
+        digest.finish_descriptor().ok_or_else(|| {
+            OpenDalError::new(
+                OpenDalErrorKind::Unexpected,
+                "layer upload digest became invalid",
+            )
+        })
+    });
+    let mut writer = operator
+        .writer_with(key)
+        .chunk(part_size)
+        .concurrent(concurrency)
+        .await?;
+    let mut buffer = vec![0u8; DIGEST_BUFFER_SIZE];
+    loop {
+        let read = reader.read(&mut buffer).await.map_err(|error| {
+            OpenDalError::new(OpenDalErrorKind::Unexpected, "read oss upload source file")
+                .set_source(error)
+        })?;
+        if read == 0 {
+            break;
+        }
+        let chunk = Bytes::copy_from_slice(&buffer[..read]);
+        hash_tx.send(chunk.clone()).await.map_err(|_| {
+            OpenDalError::new(
+                OpenDalErrorKind::Unexpected,
+                "layer upload digest task stopped",
+            )
+        })?;
+        writer.write(chunk).await?;
+    }
+    drop(hash_tx);
+    writer.close().await?;
+    hash_task.await.map_err(|error| {
+        OpenDalError::new(
+            OpenDalErrorKind::Unexpected,
+            "join layer upload digest task",
+        )
+        .set_source(error)
+    })?
+}
+
+/// Copies one object by streaming it through this process, for stores without
+/// a native copy operation.
+async fn stream_copy_object(
+    operator: &Operator,
+    from: &str,
+    to: &str,
+    part_size: usize,
+    concurrency: usize,
+) -> opendal::Result<()> {
+    let mut reader = operator.reader(from).await?.into_stream(..).await?;
+    let mut writer = operator
+        .writer_with(to)
+        .chunk(part_size)
+        .concurrent(concurrency)
+        .await?;
+    while let Some(buffer) = reader.try_next().await? {
+        writer.write(buffer).await?;
+    }
+    writer.close().await?;
+    Ok(())
+}
+
+/// Removes a provisional upload object if the owning operation is dropped
+/// before its explicit cleanup (cancellation).
+struct StagingCleanup {
+    client: OssClient,
+    key: String,
+    armed: bool,
+}
+
+impl StagingCleanup {
+    fn new(client: OssClient, key: String) -> Self {
+        Self {
+            client,
+            key,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let client = self.client.clone();
+        let key = std::mem::take(&mut self.key);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = client.delete(&key).await {
+                    warn!(
+                        key = %key,
+                        error = %error,
+                        "failed to delete provisional layer upload after cancellation"
+                    );
+                }
+            });
+        }
+    }
 }
 
 fn io_error_to_opendal(error: std::io::Error, message: &'static str) -> OpenDalError {

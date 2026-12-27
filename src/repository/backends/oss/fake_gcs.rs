@@ -39,6 +39,7 @@ struct Inner {
     uploads: HashMap<String, Upload>,
     generation: u64,
     requests: Vec<String>,
+    fail_copies: bool,
 }
 
 /// A running fake. Dropping it stops nothing: the server lives for the test
@@ -86,6 +87,12 @@ impl FakeGcs {
             .filter(|request| request.contains(needle))
             .count()
     }
+
+    /// Makes native copy requests fail, so the caller exercises its
+    /// streaming-copy fallback.
+    pub(crate) fn set_fail_copy(&self, fail: bool) {
+        self.inner.lock().unwrap().fail_copies = fail;
+    }
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -123,9 +130,11 @@ fn resource(bucket: &str, name: &str, object: &Object) -> serde_json::Value {
 
 /// The current instant in the format the store reports `updated` in.
 fn now_rfc3339() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    rfc3339_from_system_time(std::time::SystemTime::now())
+}
+
+fn rfc3339_from_system_time(at: std::time::SystemTime) -> String {
+    let now = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let seconds = now.as_secs();
     let millis = now.subsec_millis();
     let days = seconds / 86_400;
@@ -236,6 +245,12 @@ async fn handle(State(inner): State<Arc<Mutex<Inner>>>, request: Request<Body>) 
             }
             None => list(&inner, rest.trim_end_matches("/o"), &query),
         },
+        ("POST", Some(rest), _) => match rest.split_once("/copyTo/") {
+            Some((source_part, destination_part)) => {
+                copy_object(&mut inner, source_part, destination_part)
+            }
+            None => error(StatusCode::BAD_REQUEST, "unsupported request"),
+        },
         ("DELETE", Some(rest), _) => {
             let name = rest.split_once("/o/").map(|(_, name)| percent_decode(name));
             match name.and_then(|name| inner.objects.remove(&name)) {
@@ -246,6 +261,32 @@ async fn handle(State(inner): State<Arc<Mutex<Inner>>>, request: Request<Body>) 
         (method, None, None) => multipart(&mut inner, method, &path, &query, body),
         _ => error(StatusCode::BAD_REQUEST, "unsupported request"),
     }
+}
+
+fn copy_object(inner: &mut Inner, source_part: &str, destination_part: &str) -> Response {
+    if inner.fail_copies {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "injected copy failure");
+    }
+    let Some((bucket, source_name)) = source_part.split_once("/o/") else {
+        return error(StatusCode::BAD_REQUEST, "unsupported copy source");
+    };
+    let source_name = percent_decode(source_name);
+    let Some((_, destination_name)) = destination_part.split_once("/o/") else {
+        return error(StatusCode::BAD_REQUEST, "unsupported copy destination");
+    };
+    let destination_name = percent_decode(destination_name);
+    let Some(source) = inner.objects.get(&source_name).cloned() else {
+        return error(StatusCode::NOT_FOUND, "no such object");
+    };
+    inner.generation += 1;
+    let object = Object {
+        data: source.data,
+        generation: inner.generation,
+        updated: now_rfc3339(),
+    };
+    let created = resource(bucket, &destination_name, &object);
+    inner.objects.insert(destination_name, object);
+    json_reply(StatusCode::OK, created)
 }
 
 fn read(object: &Object, range: Option<&header::HeaderValue>) -> Response {
