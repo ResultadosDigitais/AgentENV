@@ -5,6 +5,8 @@ mod epoch_lease;
 // The managed-layer behavior table runs against this fake too, so it is visible
 // to the crate's test build rather than to this module alone.
 #[cfg(test)]
+mod early_upload_tests;
+#[cfg(test)]
 pub(crate) mod fake_gcs;
 #[cfg(test)]
 mod gcs_tests;

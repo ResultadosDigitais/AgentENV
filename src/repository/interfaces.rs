@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -7,7 +8,7 @@ use tempfile::NamedTempFile;
 use super::errors::{RepositoryError, RepositoryResult};
 use super::{BlobKey, DocumentCollection, DocumentKey};
 use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
-use crate::digest::{FileDigest, PendingDigest};
+use crate::digest::{FileDigest, FollowerSignal, PendingDigest};
 use crate::types::SnapshotId;
 
 /// How snapshots and volumes are published into one repository.
@@ -136,6 +137,110 @@ pub struct StoredLayerFile {
     /// `true` when a layer with that digest was already stored, so nothing was
     /// promoted into a managed layer.
     pub reused: bool,
+}
+
+/// A capture output file that a writer is still producing in increasing
+/// file-offset order. The open descriptor was taken before the capture began
+/// writing and follows the same inode through its final rename.
+pub struct GrowingLayerFile {
+    source_path: PathBuf,
+    file: std::fs::File,
+    signal: Arc<FollowerSignal>,
+}
+
+impl GrowingLayerFile {
+    pub(crate) fn open(source_path: &Path, signal: Arc<FollowerSignal>) -> std::io::Result<Self> {
+        let file = std::fs::File::open(source_path)?;
+        Ok(Self {
+            source_path: source_path.to_path_buf(),
+            file,
+            signal,
+        })
+    }
+
+    pub(crate) fn into_parts(self) -> (PathBuf, std::fs::File, Arc<FollowerSignal>) {
+        (self.source_path, self.file, self.signal)
+    }
+}
+
+/// What a publication knows about a layer when it claims an in-flight early
+/// upload.
+#[derive(Clone, Debug)]
+pub enum EarlyUploadExpectation {
+    /// The full capture descriptor already known before publication.
+    Known(FileDigest),
+    /// Only the expected byte size is known; the capture digest is the rest.
+    Size(u64),
+    /// Nothing yet; the capture digest is the authority.
+    Unknown,
+}
+
+/// How a claimed early upload ended.
+#[derive(Clone, Debug)]
+pub enum EarlyUploadOutcome {
+    /// The layer was validated and promoted (or found already stored).
+    Stored(StoredLayerFile),
+    /// The early upload could not be used; the caller must fall back to the
+    /// regular upload-after-capture path. The provisional object is already
+    /// removed.
+    Fallback { reason: &'static str },
+}
+
+#[async_trait]
+pub(crate) trait EarlyUploadHandle: Send + Sync + 'static {
+    fn layer_path(&self) -> &Path;
+
+    async fn complete(
+        &self,
+        expectation: EarlyUploadExpectation,
+    ) -> RepositoryResult<EarlyUploadOutcome>;
+
+    fn cancel(&self);
+
+    #[cfg(test)]
+    fn reader_running(&self) -> bool {
+        false
+    }
+}
+
+/// Opaque handle to a layer upload that began while the capture writer was
+/// still producing the file. Dropping the last handle before completion
+/// cancels the upload and removes its provisional object.
+#[derive(Clone)]
+pub struct InFlightLayerUpload {
+    handle: Arc<dyn EarlyUploadHandle>,
+}
+
+impl InFlightLayerUpload {
+    pub(crate) fn new(handle: Arc<dyn EarlyUploadHandle>) -> Self {
+        Self { handle }
+    }
+
+    /// The final local path of the layer this upload follows.
+    pub fn layer_path(&self) -> &Path {
+        self.handle.layer_path()
+    }
+
+    /// Waits for the upload to finish, validates it against `expectation` and
+    /// the capture digest, then promotes or discards the provisional object.
+    pub async fn complete(
+        &self,
+        expectation: EarlyUploadExpectation,
+    ) -> RepositoryResult<EarlyUploadOutcome> {
+        self.handle.complete(expectation).await
+    }
+
+    /// Stops the upload and removes the provisional object.
+    pub fn cancel(&self) {
+        self.handle.cancel();
+    }
+
+    /// Whether the blocking growing-file reader thread is still alive (tests
+    /// observe shutdown).
+    #[cfg(test)]
+    pub(crate) fn reader_running(&self) -> bool {
+        self.handle.reader_running()
+    }
 }
 
 /// One object found under `staging-layers/`, a provisional upload that has not
@@ -387,6 +492,23 @@ pub trait Repository: Send + Sync {
             self.put_blob(&key, BlobBody::File(source)).await?;
         }
         Ok(StoredLayerFile { digest, reused })
+    }
+
+    /// Starts streaming a layer whose file a capture writer is still producing
+    /// in increasing file-offset order, into the repository's provisional key.
+    ///
+    /// The returned handle is claimed by the publication that validates the
+    /// upload against the capture descriptor and promotes it. Backends that
+    /// cannot follow a growing file return `Ok(None)`; the publication then
+    /// uploads after capture.
+    async fn start_growing_layer_upload(
+        &self,
+        _role: LayerRole,
+        _layer_path: &Path,
+        _source: GrowingLayerFile,
+        _digest: PendingDigest,
+    ) -> RepositoryResult<Option<InFlightLayerUpload>> {
+        Ok(None)
     }
 
     /// Where readers on this node find a blob: in place on a shared filesystem,

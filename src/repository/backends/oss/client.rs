@@ -1,8 +1,11 @@
-use std::path::Path;
-use std::sync::Arc;
+use std::io::{Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{stream, TryStreamExt};
 use object_store_operator::{
@@ -17,10 +20,16 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 use url::Url;
 
-use crate::digest::{FileDigest, SequentialSha256, DIGEST_BUFFER_SIZE};
+use crate::digest::{
+    spawn_following_file_stream, FileDigest, FollowerSignal, PendingDigest, SequentialSha256,
+    DIGEST_BUFFER_SIZE,
+};
 use crate::prometheus::MetricGuard;
 use crate::repository::staging_layer_key;
-use crate::repository::{BlobKey, RepositoryError, RepositoryResult};
+use crate::repository::{
+    BlobKey, EarlyUploadExpectation, EarlyUploadHandle, EarlyUploadOutcome, GrowingLayerFile,
+    InFlightLayerUpload, RepositoryError, RepositoryResult,
+};
 
 /// Multipart part size for streaming file uploads. S3/OSS caps a multipart
 /// upload at 10,000 parts, so this bounds the largest uploadable object
@@ -794,6 +803,64 @@ impl OssClient {
             .await
     }
 
+    /// Starts streaming a growing capture file into a provisional
+    /// `staging-layers/` key. The stream only follows bytes the capture writer
+    /// already confirmed in file-offset order; the caller keeps the capture
+    /// digest and validates/promotes the provisional object later.
+    pub(crate) async fn start_growing_layer_upload(
+        &self,
+        layer_path: &Path,
+        source: GrowingLayerFile,
+        digest: PendingDigest,
+        artifact: OssUploadArtifact,
+    ) -> RepositoryResult<InFlightLayerUpload> {
+        self.start_growing_layer_upload_with(
+            layer_path,
+            source,
+            digest,
+            artifact,
+            CHUNK_SIZE,
+            UPLOAD_CONCURRENCY,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_growing_layer_upload_with(
+        &self,
+        layer_path: &Path,
+        source: GrowingLayerFile,
+        digest: PendingDigest,
+        artifact: OssUploadArtifact,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<InFlightLayerUpload> {
+        let token = uuid::Uuid::now_v7().to_string();
+        let staging_key = staging_layer_key(&token);
+        let staging_full_key = self.full_key(&staging_key);
+        let (source_path, file, signal) = source.into_parts();
+        let upload = Arc::new(OssEarlyUpload {
+            client: self.clone(),
+            staging_key,
+            staging_full_key,
+            layer_path: layer_path.to_path_buf(),
+            source_path,
+            source_file: Arc::new(Mutex::new(file)),
+            digest,
+            signal,
+            artifact,
+            part_size,
+            concurrency,
+            slots: Mutex::new(EarlyUploadSlots {
+                join: None,
+                abort: None,
+            }),
+            reader_running: Arc::new(AtomicBool::new(false)),
+            resolved: AtomicBool::new(false),
+        });
+        upload.spawn();
+        Ok(InFlightLayerUpload::new(upload))
+    }
+
     async fn put_layer_file_with(
         &self,
         source: &Path,
@@ -1251,6 +1318,411 @@ impl OssClient {
         *cached_operator.write().await = Some(entry.clone());
         Ok(entry)
     }
+}
+
+enum EarlyUploadTaskError {
+    File(std::io::Error),
+    Reader(std::io::Error),
+    Upload(OpenDalError),
+    Client(String),
+}
+
+impl EarlyUploadTaskError {
+    fn fallback_reason(&self) -> &'static str {
+        match self {
+            Self::File(_) => "source_file_unavailable",
+            Self::Reader(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                "reader_cancelled"
+            }
+            Self::Reader(_) => "reader_failed",
+            Self::Upload(_) | Self::Client(_) => "upload_error",
+        }
+    }
+}
+
+impl std::fmt::Debug for EarlyUploadTaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(error) => write!(f, "source file: {error}"),
+            Self::Reader(error) => write!(f, "reader: {error}"),
+            Self::Upload(error) => write!(f, "upload: {error}"),
+            Self::Client(error) => write!(f, "client: {error}"),
+        }
+    }
+}
+
+struct EarlyUploadSlots {
+    join: Option<tokio::task::JoinHandle<Result<u64, EarlyUploadTaskError>>>,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+struct OssEarlyUpload {
+    client: OssClient,
+    staging_key: String,
+    staging_full_key: String,
+    layer_path: PathBuf,
+    source_path: PathBuf,
+    source_file: Arc<Mutex<std::fs::File>>,
+    digest: PendingDigest,
+    signal: Arc<FollowerSignal>,
+    artifact: OssUploadArtifact,
+    part_size: usize,
+    concurrency: usize,
+    slots: Mutex<EarlyUploadSlots>,
+    reader_running: Arc<AtomicBool>,
+    resolved: AtomicBool,
+}
+
+impl OssEarlyUpload {
+    fn spawn(self: &Arc<Self>) {
+        let client = self.client.clone();
+        let staging_key = self.staging_key.clone();
+        let staging_full_key = self.staging_full_key.clone();
+        let source_path = self.source_path.clone();
+        let source_file = Arc::clone(&self.source_file);
+        let signal = Arc::clone(&self.signal);
+        let reader_running = Arc::clone(&self.reader_running);
+        let part_size = self.part_size;
+        let concurrency = self.concurrency;
+        let join = tokio::spawn(async move {
+            run_growing_upload_task(
+                client,
+                staging_key,
+                staging_full_key,
+                source_path,
+                source_file,
+                signal,
+                reader_running,
+                part_size,
+                concurrency,
+            )
+            .await
+        });
+        let abort = join.abort_handle();
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.join = Some(join);
+        slots.abort = Some(abort);
+    }
+
+    fn cancel_upload(&self) {
+        if self.resolved.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.signal.cancel_readers();
+        let abort = self
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .abort
+            .take();
+        if let Some(abort) = abort {
+            abort.abort();
+        }
+        let client = self.client.clone();
+        let key = self.staging_key.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = client.delete(&key).await {
+                    warn!(
+                        key = %key,
+                        error = %error,
+                        "failed to delete provisional layer upload after cancellation"
+                    );
+                }
+            });
+        }
+    }
+
+    async fn delete_staging(&self) {
+        if let Err(error) = self.client.delete(&self.staging_key).await {
+            warn!(
+                key = %self.staging_key,
+                error = %error,
+                "failed to delete provisional layer upload"
+            );
+        }
+        self.resolved.store(true, Ordering::SeqCst);
+    }
+
+    async fn complete_inner(
+        &self,
+        expectation: EarlyUploadExpectation,
+    ) -> RepositoryResult<EarlyUploadOutcome> {
+        let join = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.join.take()
+        };
+        let Some(join) = join else {
+            return Err(RepositoryError::backend(
+                "claim early layer upload",
+                anyhow::anyhow!("early layer upload was already claimed"),
+            ));
+        };
+        let streamed = match join.await {
+            Ok(Ok(streamed)) => streamed,
+            Ok(Err(error)) => {
+                let reason = error.fallback_reason();
+                warn!(
+                    layer = %self.layer_path.display(),
+                    error = ?error,
+                    reason,
+                    "early layer upload failed; falling back to uploading after capture"
+                );
+                self.delete_staging().await;
+                return Ok(EarlyUploadOutcome::Fallback { reason });
+            }
+            Err(error) => {
+                warn!(
+                    layer = %self.layer_path.display(),
+                    error = %error,
+                    "early layer upload task ended without a result; falling back to uploading after capture"
+                );
+                self.signal.cancel_readers();
+                self.delete_staging().await;
+                return Ok(EarlyUploadOutcome::Fallback {
+                    reason: "upload_task_aborted",
+                });
+            }
+        };
+        let descriptor = match self.digest.resolve().await {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                warn!(
+                    layer = %self.layer_path.display(),
+                    error = %error,
+                    "capture digest unavailable for early layer upload; falling back to uploading after capture"
+                );
+                self.delete_staging().await;
+                return Ok(EarlyUploadOutcome::Fallback {
+                    reason: "digest_unavailable",
+                });
+            }
+        };
+        match &expectation {
+            EarlyUploadExpectation::Known(expected) => {
+                if let Err(error) = crate::repository::validate_expected_layer_descriptor(
+                    &self.layer_path,
+                    &descriptor,
+                    &expected.sha256,
+                    expected.size,
+                ) {
+                    self.delete_staging().await;
+                    return Err(error);
+                }
+            }
+            EarlyUploadExpectation::Size(expected_size) => {
+                if descriptor.size != *expected_size {
+                    self.delete_staging().await;
+                    return Err(RepositoryError::Backend {
+                        message: format!(
+                            "managed layer descriptor size mismatch for '{}': descriptor says {expected_size}, capture has {}",
+                            self.layer_path.display(),
+                            descriptor.size
+                        ),
+                        source: None,
+                    });
+                }
+            }
+            EarlyUploadExpectation::Unknown => {}
+        }
+        if streamed != descriptor.size {
+            warn!(
+                layer = %self.layer_path.display(),
+                streamed,
+                expected = descriptor.size,
+                "early layer upload streamed a different byte count than the capture descriptor; falling back to uploading after capture"
+            );
+            self.delete_staging().await;
+            return Ok(EarlyUploadOutcome::Fallback {
+                reason: "size_mismatch",
+            });
+        }
+        let final_key = managed_layer_key(&descriptor.sha256);
+        let promoted = async {
+            let exists = self.client.exists(&final_key).await.map_err(|error| {
+                RepositoryError::backend(format!("check managed layer '{final_key}'"), error)
+            })?;
+            if exists {
+                return RepositoryResult::Ok(true);
+            }
+            self.client
+                .copy_object(&self.staging_key, &final_key)
+                .await
+                .map_err(|error| {
+                    RepositoryError::backend(
+                        format!("promote staged layer to '{final_key}'"),
+                        error,
+                    )
+                })?;
+            Ok(false)
+        }
+        .await;
+        match promoted {
+            Ok(reused) => {
+                if !reused {
+                    metrics::counter!(
+                        "agentenv_snapshot_oss_upload_bytes_total",
+                        "operation" => "growing_layer",
+                        "artifact" => self.artifact.as_str(),
+                    )
+                    .increment(descriptor.size);
+                }
+                if let Err(error) = self.client.delete(&self.staging_key).await {
+                    warn!(
+                        key = %self.staging_key,
+                        error = %error,
+                        "failed to delete provisional layer upload"
+                    );
+                }
+                self.resolved.store(true, Ordering::SeqCst);
+                Ok(EarlyUploadOutcome::Stored(
+                    crate::repository::StoredLayerFile {
+                        digest: descriptor,
+                        reused,
+                    },
+                ))
+            }
+            Err(error) => {
+                warn!(
+                    layer = %self.layer_path.display(),
+                    error = %error,
+                    "failed to promote early layer upload; falling back to uploading after capture"
+                );
+                self.delete_staging().await;
+                Ok(EarlyUploadOutcome::Fallback {
+                    reason: "promote_error",
+                })
+            }
+        }
+    }
+}
+
+impl Drop for OssEarlyUpload {
+    fn drop(&mut self) {
+        if !self.resolved.load(Ordering::SeqCst) {
+            self.cancel_upload();
+        }
+    }
+}
+
+#[async_trait]
+impl EarlyUploadHandle for OssEarlyUpload {
+    fn layer_path(&self) -> &Path {
+        &self.layer_path
+    }
+
+    async fn complete(
+        &self,
+        expectation: EarlyUploadExpectation,
+    ) -> RepositoryResult<EarlyUploadOutcome> {
+        self.complete_inner(expectation).await
+    }
+
+    fn cancel(&self) {
+        self.cancel_upload();
+    }
+
+    #[cfg(test)]
+    fn reader_running(&self) -> bool {
+        self.reader_running.load(Ordering::SeqCst)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_growing_upload_task(
+    client: OssClient,
+    staging_key: String,
+    staging_full_key: String,
+    source_path: PathBuf,
+    source_file: Arc<Mutex<std::fs::File>>,
+    signal: Arc<FollowerSignal>,
+    reader_running: Arc<AtomicBool>,
+    part_size: usize,
+    concurrency: usize,
+) -> Result<u64, EarlyUploadTaskError> {
+    let mut cleanup = StagingCleanup::new(client.clone(), staging_key.clone());
+    let result = async {
+        let current = client
+            .ensure_fresh_operator(&client.operator_config, &client.cached_operator)
+            .await
+            .map_err(|error| EarlyUploadTaskError::Client(error.to_string()))?;
+        let file = {
+            let file = source_file.lock().unwrap_or_else(PoisonError::into_inner);
+            file.try_clone().map_err(EarlyUploadTaskError::File)?
+        };
+        let mut file = file;
+        file.seek(SeekFrom::Start(0))
+            .map_err(EarlyUploadTaskError::File)?;
+        let (mut chunks, reader_join) = spawn_following_file_stream(
+            source_path,
+            file,
+            Arc::clone(&signal),
+            Arc::clone(&reader_running),
+        );
+        let streamed = stream_followed_chunks_into_operator(
+            current.operator(),
+            &staging_full_key,
+            &mut chunks,
+            part_size,
+            concurrency,
+        )
+        .await;
+        if streamed.is_err() {
+            signal.cancel_readers();
+        }
+        drop(chunks);
+        let _ = reader_join.await;
+        streamed
+    }
+    .await;
+    if result.is_err() {
+        if let Err(error) = client.delete(&staging_key).await {
+            warn!(
+                key = %staging_key,
+                error = %error,
+                "failed to delete provisional layer upload after early upload error"
+            );
+        }
+    }
+    cleanup.disarm();
+    result
+}
+
+async fn stream_followed_chunks_into_operator(
+    operator: &Operator,
+    key: &str,
+    chunks: &mut tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    part_size: usize,
+    concurrency: usize,
+) -> Result<u64, EarlyUploadTaskError> {
+    let mut writer = operator
+        .writer_with(key)
+        .chunk(part_size)
+        .concurrent(concurrency)
+        .await
+        .map_err(EarlyUploadTaskError::Upload)?;
+    let mut total = 0u64;
+    loop {
+        match chunks.recv().await {
+            Some(Ok(chunk)) if chunk.is_empty() => break,
+            Some(Ok(chunk)) => {
+                total = total.saturating_add(chunk.len() as u64);
+                writer
+                    .write(Bytes::from(chunk))
+                    .await
+                    .map_err(EarlyUploadTaskError::Upload)?;
+            }
+            Some(Err(error)) => return Err(EarlyUploadTaskError::Reader(error)),
+            None => {
+                return Err(EarlyUploadTaskError::Reader(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "growing capture file stream ended before the capture finished",
+                )))
+            }
+        }
+    }
+    writer.close().await.map_err(EarlyUploadTaskError::Upload)?;
+    Ok(total)
 }
 
 fn detect_addressing_style(endpoint: &str, bucket: &str) -> Result<AddressingStyle> {

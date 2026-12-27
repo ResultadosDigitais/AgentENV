@@ -7,9 +7,12 @@ mod layout;
 
 pub use build_cache::{BuildCacheState, BuildCacheStore};
 pub use errors::{RepositoryError, RepositoryResult};
-pub(crate) use interfaces::{validate_expected_layer_descriptor, validate_layer_file_size};
+pub(crate) use interfaces::{
+    validate_expected_layer_descriptor, validate_layer_file_size, EarlyUploadHandle,
+};
 pub use interfaces::{
-    BlobBody, BlobLocation, DocumentChange, DocumentUpdate, LayerDigestExpectation, LayerRole,
+    BlobBody, BlobLocation, DocumentChange, DocumentUpdate, EarlyUploadExpectation,
+    EarlyUploadOutcome, GrowingLayerFile, InFlightLayerUpload, LayerDigestExpectation, LayerRole,
     MaintenanceLock, ManagedLayerObject, PublishPolicy, Repository, StagingLayerObject,
     StoredLayerFile, MAINTENANCE_LOCK_STALE_AFTER,
 };
