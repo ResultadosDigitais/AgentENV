@@ -467,7 +467,7 @@ async fn ensure_regctl(deps_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn write_generated_overlaybd_global_configs(
+pub fn write_generated_overlaybd_global_configs(
     config: &AppConfig,
     p2p_facade_address: Option<&str>,
 ) -> Result<()> {

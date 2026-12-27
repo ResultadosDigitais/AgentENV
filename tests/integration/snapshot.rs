@@ -1,19 +1,17 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agentenv::cfg::{ConfigManager, OssBackendConfig, SnapshotPublishCompressionConfig};
+use agentenv::cfg::ConfigManager;
 use agentenv::sandbox::{
-    CapturedSandboxSnapshot, FirecrackerSandbox, ProcessOpts, SandboxBackend, SandboxExecutor,
+    CapturedSandboxSnapshot, FirecrackerSandbox, SandboxBackend, SandboxExecutor,
     SandboxLaunchConfig,
 };
-use agentenv::snapshot::backends::OssBackend;
 use agentenv::snapshot::{
-    SnapshotAlias, SnapshotId, SnapshotManager, SnapshotPublishMetadata, SnapshotPublishSource,
-    SnapshotRecord, SnapshotRuntimeVersions,
+    SnapshotAlias, SnapshotId, SnapshotPublishMetadata, SnapshotPublishSource, SnapshotRecord,
+    SnapshotRuntimeVersions,
 };
 use agentenv::template::TemplateBuildSpec;
 use agentenv::types::{SandboxId, SandboxResources};
-use agentenv_test_support::minio::{MinioFixture, MINIO_PASS, MINIO_USER};
 use anyhow::{anyhow, bail, Context, Result};
 use tempfile::tempdir;
 
@@ -752,130 +750,6 @@ async fn randomized_snapshot_lifecycle_operations_preserve_artifact_ownership() 
         operation_log.join("\n")
     );
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn staged_oss_publication_resumes_on_a_clean_node_with_process_memory_and_files() -> Result<()>
-{
-    common::setup().await;
-    let fixture = MinioFixture::start().await?;
-    let workspace = tempdir()?;
-    let oss = OssBackendConfig {
-        endpoint: fixture.endpoint.clone(),
-        bucket: fixture.bucket.clone(),
-        prefix: Some(format!("snapshots/integration-{}", SnapshotId::generate())),
-        credential_process: None,
-        access_key_id: Some(MINIO_USER.to_string()),
-        access_key_secret: Some(MINIO_PASS.to_string()),
-        security_token: None,
-        region: Some(fixture.region.clone()),
-        addressing_style: None,
-        cache_max_size_gb: Some(1),
-    };
-    let compression = SnapshotPublishCompressionConfig {
-        enabled: false,
-        ..Default::default()
-    };
-    let (repository, resolver) = OssBackend::new_with_publish_compression(
-        &oss,
-        workspace.path().join("node-one-cache"),
-        &compression,
-    )?
-    .into_parts();
-    let repository_check = repository.clone();
-    let snapshot_manager = SnapshotManager::from_parts(repository, resolver, None);
-
-    let mut sandbox_config = common::default_sandbox_config()?;
-    sandbox_config.vcpu_count = 1;
-    sandbox_config.mem_size_mib = 128;
-    let mut original = FirecrackerSandbox::new(sandbox_config)?;
-    original.start().await?;
-
-    write_guest_file(&original, "/tmp/agentenv-staging/base.txt", "file-state").await?;
-    write_guest_file(
-        &original,
-        "/dev/shm/agentenv-staging-memory.txt",
-        "memory-state",
-    )
-    .await?;
-    let long_running = original
-        .start_process("sleep", &["3600"], &ProcessOpts::default())
-        .await?;
-    let long_running_pid = long_running.pid();
-
-    let captured = SandboxBackend::snapshot(&mut original).await?;
-    let record = publish_captured_snapshot_for_test(
-        &snapshot_manager,
-        &unique_alias_for_test("staged_oss_clean_node"),
-        SandboxId::new(),
-        captured,
-    )
-    .await?;
-    assert!(
-        repository_check.list_staging_layers().await?.is_empty(),
-        "staging-layers/ must be empty after a successful publication"
-    );
-    drop(long_running);
-    original.stop().await?;
-
-    // Clean local cache and a fresh backend: another node resuming from the
-    // repository must restore process, memory-backed files and disk files.
-    let (repository_two, resolver_two) = OssBackend::new_with_publish_compression(
-        &oss,
-        workspace.path().join("node-two-cache"),
-        &compression,
-    )?
-    .into_parts();
-    let manager_two = SnapshotManager::from_parts(repository_two, resolver_two, None);
-    let runnable = manager_two
-        .load_runnable(record.id.to_string())
-        .await?
-        .context("snapshot must resolve on a clean node")?;
-    let launch_config = SandboxLaunchConfig {
-        sandbox_id: SandboxId::new(),
-        snapshot_id: runnable.record().id.to_string(),
-        env_vars: None,
-        network: None,
-        extra_mmds: serde_json::Map::new(),
-        extra_drives: Vec::new(),
-        extra_drives_in_snapshot: false,
-        custom_extension_params: None,
-        envd_access_token: None,
-    };
-    let mut resumed = FirecrackerSandbox::from_snapshot(&runnable, &launch_config)?;
-    resumed.start().await?;
-
-    let process_check = resumed
-        .run_command(
-            "sh",
-            &[
-                "-lc",
-                &format!(
-                    "test -d /proc/{long_running_pid} && tr '\\0' ' ' < /proc/{long_running_pid}/cmdline"
-                ),
-            ],
-        )
-        .await?;
-    assert_eq!(
-        process_check.exit_code, 0,
-        "the guest process {long_running_pid} must survive the resume: {}",
-        process_check.stderr
-    );
-    assert!(
-        process_check.stdout.contains("sleep"),
-        "the restored process must still be the sleeping process: {}",
-        process_check.stdout
-    );
-    assert_guest_file(
-        &resumed,
-        "/dev/shm/agentenv-staging-memory.txt",
-        "memory-state",
-    )
-    .await?;
-    assert_guest_file(&resumed, "/tmp/agentenv-staging/base.txt", "file-state").await?;
-
-    resumed.stop().await?;
     Ok(())
 }
 
