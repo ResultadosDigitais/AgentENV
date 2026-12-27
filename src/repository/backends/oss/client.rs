@@ -295,7 +295,6 @@ impl OssClient {
         )
     }
 
-    /// Read a small object entirely into memory.
     /// Test entry point: runs the full staging, digest, copy and cleanup flow
     /// on a caller-provided reader against this client's operator.
     #[cfg(test)]
@@ -356,6 +355,7 @@ impl OssClient {
         self.put_staged_layer(staging_key, upload, artifact).await
     }
 
+    /// Read a small object entirely into memory.
     pub(crate) async fn get_bytes(&self, key: &str) -> Result<Bytes> {
         let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_bytes");
         let result = self
