@@ -775,7 +775,10 @@ fn capture_running_sandbox(
     handle: &Handle,
     sandbox: &mut FirecrackerSandbox,
 ) -> Result<CapturedSandboxSnapshot> {
-    Ok(handle.block_on(SandboxBackend::snapshot(sandbox))?)
+    Ok(handle.block_on(SandboxBackend::snapshot(
+        sandbox,
+        agentenv::snapshot::SnapshotCaptureMode::LocalOnly,
+    ))?)
 }
 
 fn pause_running_sandbox(

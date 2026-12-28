@@ -1,12 +1,15 @@
 pub(crate) mod artifact_cache;
 pub mod backends;
 mod catalog;
+pub(crate) mod early_upload;
 pub mod image_export;
 mod manager;
 #[doc(hidden)]
 pub mod mock;
 pub(crate) mod p2p;
+pub(crate) mod pending_capture;
 pub(crate) mod publish;
+mod published_layers;
 pub(crate) mod recontainerize;
 pub(crate) mod resolver;
 pub(crate) mod runtime_support;
@@ -15,6 +18,7 @@ pub(crate) mod store;
 mod types;
 
 pub use catalog::{SnapshotCatalog, SnapshotListFilter};
+pub use early_upload::SnapshotCaptureMode;
 pub use manager::SnapshotManager;
 pub use publish::SnapshotPublication;
 pub use resolver::SnapshotRuntimeResolver;

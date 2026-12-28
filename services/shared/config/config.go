@@ -81,6 +81,12 @@ type NodeResourceLimit struct {
 	// but still occupy persisted state on the node, so operators may want a
 	// separate ceiling on total node footprint (including paused) on top of
 	// the active-only ceilings above.
+	//
+	// MaxAllocatedCPUIncludingPaused is the only source of an including-paused
+	// CPU ceiling. It is never derived from MaxCPUAllocatedPercent: CPU is
+	// compressible and paused sandboxes released their vCPUs, so deriving it
+	// would refuse nodes on CPU that does not exist. The memory ceiling keeps
+	// the margin-derived form because memory is not compressible.
 	MaxSandboxCountIncludingPaused         *uint32 `json:"max_sandbox_count_including_paused"`
 	MaxAllocatedCPUIncludingPaused         *uint32 `json:"max_allocated_cpu_including_paused"`
 	MaxAllocatedMemoryBytesIncludingPaused *uint64 `json:"max_allocated_memory_bytes_including_paused"`
@@ -90,8 +96,21 @@ type NodeResourceLimit struct {
 	// memory_total_bytes - margin), recomputed from the node's own reading at
 	// admission time. Absent (the default) preserves the historical behaviour
 	// byte for byte and is the rollback path. A margin below 8 GiB is refused
-	// by the ceiling leaf, not honoured.
+	// by the ceiling leaf, not honoured. The margin produces a memory ceiling
+	// only; the including-paused CPU ceiling still needs the explicit cap.
 	MaxAllocatedMemoryMarginBytes *uint64 `json:"max_allocated_memory_margin_bytes"`
+
+	// PausedMemoryAdmissionPercent is the share of the paused sandboxes'
+	// memory reservation that counts toward the including-paused memory
+	// ceiling, from 0 to 100. A paused sandbox does not hold RAM: its memory
+	// was written to the node's paused artifacts, and the reservation only
+	// guarantees that its resume fits on the owner again. Counting all of it
+	// (100, the default and the rollback) reserves memory for every paused
+	// sandbox to resume at the same moment; a lower share bets that only that
+	// fraction resumes together. A resume that no longer fits on its owner is
+	// refused by name and retried, never placed on a full node, because the
+	// active-memory and real-usage limits still apply to it in full.
+	PausedMemoryAdmissionPercent *uint32 `json:"paused_memory_admission_percent"`
 
 	// AdmissionLayers are the VM shapes whose admission is published per node
 	// by the scheduler and read by the gateway's /nodes response. When absent
@@ -110,7 +129,11 @@ type NodeResourceLimit struct {
 	// per-layer verdict; "shadow" evaluates the rule and publishes the verdict
 	// and the shadow outcomes while deciding exactly like "off"; "off" is the
 	// kill switch that restores the pre-OPSAI-6200 routing and publishes
-	// nothing.
+	// nothing; "memory" (OPSAI-10759) publishes the same verdict and decides
+	// ONLY the memory ceiling (allocated, used and including-paused), leaving
+	// CPU, disk and the starting cap observed — the memory of every microVM is
+	// charged to the runtime cgroup, so an observed memory ceiling is an OOM
+	// that takes every sandbox of the node.
 	ShapeAdmission *string `json:"shape_admission"`
 	// MemoryUsedMeter selects the node memory figure max_memory_used_percent
 	// compares: "raw" (default) is memory_used_bytes, the cgroup
@@ -181,10 +204,16 @@ const (
 	// "on" decides by the shape rule, "off" restores the pre-OPSAI-6200 routing
 	// and "shadow" evaluates the rule and records a verdict while deciding
 	// exactly like "off", so the rule can be measured for 24 h before it
-	// starts rejecting.
+	// starts rejecting. "memory" (OPSAI-10759) closes the one hole that made a
+	// resume on an over-full owner admissible: it decides the memory ceiling
+	// (allocated, used and including-paused) on create AND resume while leaving
+	// every other layer observed, because memory is the only non-compressible
+	// resource whose overshoot is an OOM of the runtime cgroup that takes every
+	// microVM of the node.
 	ShapeAdmissionOn     = "on"
 	ShapeAdmissionOff    = "off"
 	ShapeAdmissionShadow = "shadow"
+	ShapeAdmissionMemory = "memory"
 
 	// DefaultGatewayRequestTimeout is the gateway request timeout applied when
 	// gateway.request_timeout is absent.
@@ -254,9 +283,9 @@ func (l *NodeResourceLimit) ResolvedMemoryUsedMeter() string {
 	}
 }
 
-// ResolvedShapeAdmission returns "on", "off" or "shadow", defaulting to "on".
-// Unknown values resolve to "on" so a typo cannot silently disable the rule;
-// Validate rejects them at startup.
+// ResolvedShapeAdmission returns "on", "off", "shadow" or "memory",
+// defaulting to "on". Unknown values resolve to "on" so a typo cannot silently
+// disable the rule; Validate rejects them at startup.
 func (l *NodeResourceLimit) ResolvedShapeAdmission() string {
 	if l == nil || l.ShapeAdmission == nil {
 		return ShapeAdmissionOn
@@ -266,6 +295,8 @@ func (l *NodeResourceLimit) ResolvedShapeAdmission() string {
 		return ShapeAdmissionOff
 	case ShapeAdmissionShadow:
 		return ShapeAdmissionShadow
+	case ShapeAdmissionMemory:
+		return ShapeAdmissionMemory
 	default:
 		return ShapeAdmissionOn
 	}
@@ -284,12 +315,20 @@ func (l *NodeResourceLimit) ShapeAdmissionShadow() bool {
 	return l.ResolvedShapeAdmission() == ShapeAdmissionShadow
 }
 
+// ShapeAdmissionMemoryEnforced reports whether the mode decides ONLY the
+// memory ceiling on create and resume while the other layers stay observed.
+// It is the OPSAI-10759 mode: the runtime cgroup bounds the memory of every
+// microVM, so that ceiling can never be a mere observation.
+func (l *NodeResourceLimit) ShapeAdmissionMemoryEnforced() bool {
+	return l.ResolvedShapeAdmission() == ShapeAdmissionMemory
+}
+
 // ShapeAdmissionObserved reports whether the shape rule is evaluated at all,
 // publishing the per-layer verdict and recording shadow outcomes. It is true
-// in "on" and "shadow", false in "off".
+// in "on", "shadow" and "memory", false in "off".
 func (l *NodeResourceLimit) ShapeAdmissionObserved() bool {
 	switch l.ResolvedShapeAdmission() {
-	case ShapeAdmissionOn, ShapeAdmissionShadow:
+	case ShapeAdmissionOn, ShapeAdmissionShadow, ShapeAdmissionMemory:
 		return true
 	default:
 		return false
@@ -309,6 +348,18 @@ func (l *NodeResourceLimit) ResolvedAdmissionLayers() []AdmissionLayer {
 	layers := make([]AdmissionLayer, len(l.AdmissionLayers))
 	copy(layers, l.AdmissionLayers)
 	return layers
+}
+
+// ResolvedPausedMemoryAdmissionPercent returns the configured share of paused
+// memory that counts toward the including-paused ceiling, defaulting to 100.
+func (l *NodeResourceLimit) ResolvedPausedMemoryAdmissionPercent() uint32 {
+	if l == nil || l.PausedMemoryAdmissionPercent == nil {
+		return 100
+	}
+	if *l.PausedMemoryAdmissionPercent > 100 {
+		return 100
+	}
+	return *l.PausedMemoryAdmissionPercent
 }
 
 // CrossNodeResumeEnabled reports whether a resume may move off its owner.
@@ -424,6 +475,9 @@ func (l *NodeResourceLimit) Validate() error {
 	if l.MaxDiskUsedPercent != nil && *l.MaxDiskUsedPercent > 100 {
 		return fmt.Errorf("scheduler.node_resource_limit.max_disk_used_percent must be at most 100, got %d", *l.MaxDiskUsedPercent)
 	}
+	if l.PausedMemoryAdmissionPercent != nil && *l.PausedMemoryAdmissionPercent > 100 {
+		return fmt.Errorf("scheduler.node_resource_limit.paused_memory_admission_percent must be at most 100, got %d", *l.PausedMemoryAdmissionPercent)
+	}
 	if l.MemoryCapacitySource != nil {
 		switch strings.ToLower(strings.TrimSpace(*l.MemoryCapacitySource)) {
 		case MemoryCapacitySourceAllocatable, MemoryCapacitySourceTotal:
@@ -440,9 +494,9 @@ func (l *NodeResourceLimit) Validate() error {
 	}
 	if l.ShapeAdmission != nil {
 		switch strings.ToLower(strings.TrimSpace(*l.ShapeAdmission)) {
-		case ShapeAdmissionOn, ShapeAdmissionOff, ShapeAdmissionShadow:
+		case ShapeAdmissionOn, ShapeAdmissionOff, ShapeAdmissionShadow, ShapeAdmissionMemory:
 		default:
-			return fmt.Errorf("scheduler.node_resource_limit.shape_admission must be one of on, off, shadow, got %q", *l.ShapeAdmission)
+			return fmt.Errorf("scheduler.node_resource_limit.shape_admission must be one of on, off, shadow, memory, got %q", *l.ShapeAdmission)
 		}
 	}
 	if l.AdmissionReservation != nil {

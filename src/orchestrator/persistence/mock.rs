@@ -17,6 +17,8 @@ pub(crate) enum RecordingCall {
     PersistPaused,
     MarkResuming,
     RollbackResuming,
+    MarkMigratingOut,
+    RollbackMigratingOut,
     DeleteRecord,
     DeleteRecordAndArtifacts,
 }
@@ -29,6 +31,8 @@ impl RecordingCall {
             Self::PersistPaused => "persist_paused",
             Self::MarkResuming => "mark_resuming",
             Self::RollbackResuming => "rollback_resuming",
+            Self::MarkMigratingOut => "mark_migrating_out",
+            Self::RollbackMigratingOut => "rollback_migrating_out",
             Self::DeleteRecord => "delete_record",
             Self::DeleteRecordAndArtifacts => "delete_record_and_artifacts",
         }
@@ -129,6 +133,18 @@ impl SandboxPersister for RecordingPersister {
     async fn rollback_resuming(&self, _sandbox_id: &SandboxId) -> PersistenceResult<()> {
         self.record(RecordingCall::RollbackResuming);
         self.maybe_fail(RecordingCall::RollbackResuming)?;
+        Ok(())
+    }
+
+    async fn mark_migrating_out(&self, _sandbox_id: &SandboxId) -> PersistenceResult<()> {
+        self.record(RecordingCall::MarkMigratingOut);
+        self.maybe_fail(RecordingCall::MarkMigratingOut)?;
+        Ok(())
+    }
+
+    async fn rollback_migrating_out(&self, _sandbox_id: &SandboxId) -> PersistenceResult<()> {
+        self.record(RecordingCall::RollbackMigratingOut);
+        self.maybe_fail(RecordingCall::RollbackMigratingOut)?;
         Ok(())
     }
 

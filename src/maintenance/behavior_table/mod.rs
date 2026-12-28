@@ -36,6 +36,16 @@ pub fn layer(digest: &str) -> OverlaybdLayerRef {
     })
 }
 
+/// The same stored layer as a publish records it when the sandbox was resumed
+/// on another node: a remote lower, named by this repository's own URL.
+pub fn inherited_layer(digest: &str) -> OverlaybdLayerRef {
+    OverlaybdLayerRef::External(crate::types::ExternalLayer {
+        digest: digest.to_owned(),
+        repo_blob_url: "gs://bucket/prefix/managed-layers".to_owned(),
+        size: 4096,
+    })
+}
+
 pub fn request(mode: ManagedLayerCollectMode) -> ManagedLayerCollectRequest {
     ManagedLayerCollectRequest {
         mode,
@@ -162,6 +172,15 @@ pub async fn stored_layer_keys<R: Repository + ?Sized>(
 
 /// Writes a committed snapshot record whose rootfs cites `layers`.
 pub async fn store_snapshot_record<R: Repository + ?Sized>(repository: &R, layers: &[&str]) {
+    let rootfs_layers = layers.iter().map(|digest| layer(digest)).collect();
+    store_snapshot_record_of(repository, rootfs_layers).await;
+}
+
+/// Writes a committed snapshot record with exactly `rootfs_layers`.
+pub async fn store_snapshot_record_of<R: Repository + ?Sized>(
+    repository: &R,
+    rootfs_layers: Vec<OverlaybdLayerRef>,
+) {
     let record = SnapshotRecord {
         id: crate::types::SnapshotId::generate(),
         alias: None,
@@ -187,7 +206,7 @@ pub async fn store_snapshot_record<R: Repository + ?Sized>(repository: &R, layer
             ),
             virtualization_mode: Default::default(),
             image_configs: ImageConfigs::new(),
-            rootfs_layers: layers.iter().map(|digest| layer(digest)).collect(),
+            rootfs_layers,
             attached_drives: Vec::new(),
             volume_snapshots: Vec::new(),
             memory_layers: Vec::new(),
@@ -320,10 +339,11 @@ macro_rules! behavior_table {
             // invocation, one level up.
             use super::*;
             use $crate::maintenance::behavior_table::{
-                age_layer, cluster_live, digest, filetime_set, fresh_report_token, request,
-                store_cited_layer, store_image, store_layer, store_snapshot_record,
-                store_volume_record, stored_layer_keys, write_report_receipt_at,
-                write_unreadable_layer, LiveSandboxesUnderTest, NoLiveSandboxesUnderTest,
+                age_layer, cluster_live, digest, filetime_set, fresh_report_token, inherited_layer,
+                request, store_cited_layer, store_image, store_layer, store_snapshot_record,
+                store_snapshot_record_of, store_volume_record, stored_layer_keys,
+                write_report_receipt_at, write_unreadable_layer, LiveSandboxesUnderTest,
+                NoLiveSandboxesUnderTest,
             };
             use $crate::maintenance::{
                 collect_managed_layers, LiveSandboxes, ManagedLayerCollectMode,
@@ -446,6 +466,38 @@ macro_rules! behavior_table {
                 assert!(stored_layer_keys(repository.as_ref())
                     .await
                     .contains(&cited));
+            }
+
+            #[tokio::test]
+            async fn a_layer_inherited_from_another_node_never_leaves() {
+                let (repository, temp) = repository().await;
+                let inherited = digest("inherited");
+                let orphan = digest("orphan");
+                for digest in [&inherited, &orphan] {
+                    store_layer(repository.as_ref(), digest, 64)
+                        .await
+                        .expect("store layer");
+                }
+                store_snapshot_record_of(repository.as_ref(), vec![inherited_layer(&inherited)])
+                    .await;
+                let token = clean_report_token(&repository).await;
+                age_or_shrink_grace(&temp, &inherited, ManagedLayerCollectMode::Enforce);
+                let pass = with_receipt(
+                    age_or_shrink_grace(&temp, &orphan, ManagedLayerCollectMode::Enforce),
+                    &token,
+                );
+
+                collect_managed_layers(repository.as_ref(), &NoLiveSandboxesUnderTest, &pass)
+                    .await
+                    .expect("collect");
+
+                let remaining = stored_layer_keys(repository.as_ref()).await;
+                assert!(
+                    remaining.contains(&inherited),
+                    "a layer in use was collected: {remaining:?}"
+                );
+                // The control: an uncited layer of the same age still leaves.
+                assert!(!remaining.contains(&orphan), "{remaining:?}");
             }
 
             #[tokio::test]

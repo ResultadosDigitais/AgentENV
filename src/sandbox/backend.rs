@@ -315,12 +315,19 @@ pub trait SandboxBackend: Send + 'static {
 
     /// Capture a persistent snapshot from a running sandbox.
     ///
+    /// `capture_mode` is the caller's explicit decision whether the capture is
+    /// only node-local or is followed by a publication that may stream the
+    /// memory layer while the writer is still producing it.
+    ///
     /// After this call the sandbox is expected to continue running.
     ///
     /// [`SandboxCaptureError::Terminal`] indicates snapshot capture mutated the live
     /// runtime before failing, so callers must not keep treating the sandbox
     /// as safely runnable.
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
+    async fn snapshot(
+        &mut self,
+        capture_mode: crate::snapshot::SnapshotCaptureMode,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
 
     /// Flush and seal writable persistent-volume upper layers while keeping
     /// the sandbox running.

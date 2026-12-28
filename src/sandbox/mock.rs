@@ -371,7 +371,10 @@ impl SandboxBackend for MockSandboxBackend {
         self.behavior.apply_async(MockOperation::Resume).await
     }
 
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot(
+        &mut self,
+        _capture_mode: crate::snapshot::SnapshotCaptureMode,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         self.behavior
             .apply_capture_result(MockOperation::Snapshot)
             .await?;

@@ -173,8 +173,11 @@ func TestScheduleResumeDefersOnUnknownShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schedule resume failed: %v", err)
 	}
-	if resp.GetAdmitted() || resp.GetReason() != "" {
-		t.Fatalf("unknown shape must defer with no reason, got %+v", resp)
+	// OPSAI-10759: the deferral is NAMED. An empty reason left the caller (and
+	// the gateway's capacity-deferred response) unable to tell an unknown shape
+	// from any other refusal.
+	if resp.GetAdmitted() || resp.GetReason() != reasonUnknownPausedShape {
+		t.Fatalf("unknown shape must defer naming %q, got %+v", reasonUnknownPausedShape, resp)
 	}
 }
 

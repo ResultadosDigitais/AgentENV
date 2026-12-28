@@ -42,6 +42,8 @@ use super::types::{
 };
 use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation};
 
+#[path = "migration.rs"]
+mod migration;
 #[path = "sandbox_metrics.rs"]
 mod sandbox_metrics;
 use crate::logging::LogLevel;
@@ -978,6 +980,18 @@ where
         // Reserve builder routing while its image is resolving and while the
         // final template is publishing, even when no VM is currently running.
         let mut ids: HashSet<_> = self.store.list_ids().await?.into_iter().collect();
+        // A sandbox fenced for a cold migration belongs to its target node: the
+        // heartbeat must not claim it back while the target imports it.
+        for migrating in self
+            .store
+            .list_filtered(SandboxListFilter {
+                states: Some(vec![SandboxState::MigratingOut]),
+                ..SandboxListFilter::matches_all()
+            })
+            .await?
+        {
+            ids.remove(&migrating.id);
+        }
         ids.extend(self.template_build_ids.read().await.iter().copied());
         Ok(ids.into_iter().collect())
     }
@@ -1889,13 +1903,18 @@ where
     }
 
     /// Captures a snapshot of a running sandbox.
+    ///
+    /// `capture_mode` is the caller's explicit decision whether the capture is
+    /// only node-local or is followed by a publication that may stream the
+    /// memory layer while it is still being captured.
     pub async fn capture_snapshot(
         self: &Arc<Self>,
         sandbox_id: SandboxId,
+        capture_mode: crate::snapshot::SnapshotCaptureMode,
     ) -> Result<SnapshotCaptureResult> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("snapshot", sandbox_id, async move {
-            this.capture_snapshot_inner(sandbox_id).await
+            this.capture_snapshot_inner(sandbox_id, capture_mode).await
         })
         .await
     }
@@ -2025,12 +2044,13 @@ where
     async fn capture_snapshot_inner(
         self: Arc<Self>,
         sandbox_id: SandboxId,
+        capture_mode: crate::snapshot::SnapshotCaptureMode,
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
         let result = {
             let mut sandbox = handle.lock().await;
-            sandbox.snapshot().await
+            sandbox.snapshot(capture_mode).await
         };
         let captured_snapshot = match result {
             Ok(captured_snapshot) => captured_snapshot,
@@ -2104,10 +2124,22 @@ where
         T: Send + 'static,
     {
         self.ensure_accepting_lifecycle_operations()?;
+        self.enter_publishing(sandbox_id).await?;
 
-        // Paused -> Publishing, and nothing else may hold the sandbox while the
-        // publication reads its generation.
-        if let Err(error) = self
+        let result = self
+            .publish_paused_snapshot_guarded(sandbox_id, publish)
+            .await;
+
+        // The sandbox must always settle back to Paused, the only state a resume
+        // or delete can start from.
+        self.leave_publishing(sandbox_id).await;
+        result
+    }
+
+    /// Paused -> Publishing, so nothing else may hold the sandbox while a
+    /// publication reads its generation.
+    async fn enter_publishing(&self, sandbox_id: SandboxId) -> Result<()> {
+        match self
             .store
             .update_state_if_state(
                 &sandbox_id,
@@ -2116,35 +2148,31 @@ where
             )
             .await
         {
-            return Err(match error {
-                StoreError::StateConflict {
-                    actual_state: SandboxState::Killing,
-                    ..
-                } => OrchestratorError::SandboxNotFound(sandbox_id),
-                StoreError::StateConflict {
-                    actual_state: SandboxState::Publishing,
-                    ..
-                } => OrchestratorError::SandboxOperationConflict {
+            Ok(_) => Ok(()),
+            Err(StoreError::StateConflict {
+                actual_state: SandboxState::Killing,
+                ..
+            }) => Err(OrchestratorError::SandboxNotFound(sandbox_id)),
+            Err(StoreError::StateConflict {
+                actual_state: SandboxState::Publishing,
+                ..
+            }) => Err(OrchestratorError::SandboxOperationConflict {
+                sandbox_id,
+                operation: SandboxOperation::Snapshot,
+            }),
+            Err(StoreError::StateConflict { actual_state, .. }) => {
+                Err(OrchestratorError::InvalidSandboxState {
                     sandbox_id,
-                    operation: SandboxOperation::Snapshot,
-                },
-                StoreError::StateConflict { actual_state, .. } => {
-                    OrchestratorError::InvalidSandboxState {
-                        sandbox_id,
-                        state: actual_state,
-                    }
-                }
-                error => OrchestratorError::from(error),
-            });
+                    state: actual_state,
+                })
+            }
+            Err(error) => Err(OrchestratorError::from(error)),
         }
+    }
 
-        let result = self
-            .publish_paused_snapshot_guarded(sandbox_id, publish)
-            .await;
-
-        // The sandbox must always settle back to Paused, the only state a resume
-        // or delete can start from. A failure to write it is reported but never
-        // hides the publication's own outcome.
+    /// Publishing -> Paused. A failure to write it is reported but never hides
+    /// the outcome of the operation that held the sandbox.
+    async fn leave_publishing(&self, sandbox_id: SandboxId) {
         if let Err(error) = self
             .store
             .update_state_if_state(
@@ -2160,7 +2188,6 @@ where
                 "failed to restore Paused state after publishing paused snapshot"
             );
         }
-        result
     }
 
     async fn publish_paused_snapshot_guarded<T, Cb, Fut>(
@@ -3297,7 +3324,9 @@ where
             let sandboxes = self
                 .store
                 .list_filtered(SandboxListFilter {
-                    excluded_states: Some(vec![SandboxState::Paused]),
+                    // A migrating-out sandbox is down like a paused one; its
+                    // migration settles it, never the shutdown.
+                    excluded_states: Some(vec![SandboxState::Paused, SandboxState::MigratingOut]),
                     ..SandboxListFilter::matches_all()
                 })
                 .await?;
@@ -3315,7 +3344,7 @@ where
             for metadata in sandboxes {
                 let sandbox_id = metadata.id;
                 match metadata.state {
-                    SandboxState::Paused => {
+                    SandboxState::Paused | SandboxState::MigratingOut => {
                         unreachable!("paused sandboxes should have been filtered out")
                     }
                     SandboxState::Running => {

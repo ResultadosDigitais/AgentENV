@@ -101,6 +101,7 @@ name = "agentenv"
 version = "0.2.4"
 dependencies = [
  "agentenv-observability",
+ "agentenv-test-support",
  "agentenv_http_server",
  "anyhow",
  "async-trait",
@@ -146,6 +147,7 @@ dependencies = [
  "rand 0.10.1",
  "reqsign",
  "reqwest 0.13.3",
+ "ring",
  "rocksdb",
  "rtnetlink",
  "semver",

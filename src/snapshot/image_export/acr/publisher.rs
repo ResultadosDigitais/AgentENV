@@ -118,7 +118,13 @@ impl AcrDiskImageExporter {
                             local,
                         )
                         .await?;
-                    let descriptor = (upload.digest().to_string(), upload.size());
+                    let descriptor = (
+                        upload
+                            .digest()
+                            .expect("ACR upload descriptor is known")
+                            .to_string(),
+                        upload.size().expect("ACR upload descriptor is known"),
+                    );
                     local_layers.push(upload);
                     descriptor
                 }
@@ -246,7 +252,10 @@ impl AcrDiskImageExporter {
                 let upload = prepare_layer_upload(
                     &local.path,
                     self.publish_compression,
-                    Some((digest.as_str(), *size)),
+                    crate::repository::LayerDigestExpectation::Known(digest::FileDigest {
+                        size: *size,
+                        sha256: digest.clone(),
+                    }),
                 )
                 .await?;
                 client
@@ -255,8 +264,8 @@ impl AcrDiskImageExporter {
                         repo_blob_url,
                         repository,
                         upload.path(),
-                        upload.digest(),
-                        upload.size(),
+                        upload.digest().expect("ACR upload descriptor is known"),
+                        upload.size().expect("ACR upload descriptor is known"),
                     )
                     .await
                     .map_err(RepositoryError::from)?;
@@ -284,7 +293,10 @@ impl AcrDiskImageExporter {
                 let mut upload = prepare_layer_upload(
                     &dense_path,
                     self.publish_compression,
-                    Some((&descriptor.digest, descriptor.size)),
+                    crate::repository::LayerDigestExpectation::Known(digest::FileDigest {
+                        size: descriptor.size,
+                        sha256: descriptor.digest.clone(),
+                    }),
                 )
                 .await?;
                 upload.retain_source(dense_temp);
@@ -294,8 +306,8 @@ impl AcrDiskImageExporter {
                         repo_blob_url,
                         repository,
                         upload.path(),
-                        upload.digest(),
-                        upload.size(),
+                        upload.digest().expect("ACR upload descriptor is known"),
+                        upload.size().expect("ACR upload descriptor is known"),
                     )
                     .await
                     .map_err(RepositoryError::from)?;
@@ -679,8 +691,8 @@ mod tests {
         let descriptor = FileDigest::describe_blocking(blob).unwrap();
         assert_eq!(outcome.local_layers.len(), 1);
         let retained = &outcome.local_layers[0];
-        assert_eq!(retained.digest(), descriptor.sha256);
-        assert_eq!(retained.size(), descriptor.size);
+        assert_eq!(retained.digest(), Some(descriptor.sha256.as_str()));
+        assert_eq!(retained.size(), Some(descriptor.size));
         assert_eq!(fs::read(retained.path()).unwrap(), fs::read(blob).unwrap());
         assert_eq!(
             outcome.layers,
