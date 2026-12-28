@@ -21,6 +21,7 @@ use crate::cfg::SnapshotImageStoragePolicy;
 use crate::digest::{FollowerSignal, PendingDigest};
 use crate::overlaybd::OverlaybdCompactOutput;
 use crate::repository::{GrowingLayerFile, InFlightLayerUpload, LayerRole, Repository};
+use crate::snapshot::published_layers::PublishedLayers;
 
 /// Caller's explicit decision about whether a snapshot capture is only
 /// node-local or is going to be published.
@@ -238,6 +239,12 @@ pub(crate) async fn start_disk_layer_upload(
             layer = %final_layer_path.display(),
             "source-registry disk publication uses the upload-after-capture path"
         );
+        return None;
+    }
+    // The next pause adopts a sealed layer by hard link. The publication still
+    // probes the repository for it and uploads it again if it was collected.
+    if PublishedLayers::shared().holds_raw(final_layer_path) {
+        record_capture_outcome(role, "already_published");
         return None;
     }
     if has_early_layer_upload(final_layer_path) {
@@ -1302,5 +1309,64 @@ mod tests {
             .iter()
             .all(|name| !name.contains("staging-layers/")));
         drop(guard);
+    }
+
+    /// Sending an adopted layer again just to learn that it was stored took 10
+    /// to 18 s for each 5 GB, on every pause.
+    #[tokio::test]
+    async fn an_adopted_disk_layer_already_published_is_neither_read_nor_sent_again() {
+        let fake = FakeGcs::start().await;
+        let repository = raw_oss_repository(&fake, "p");
+        let root = tempfile::tempdir().unwrap();
+        let memory_path = root.path().join("mem_image").join("overlaybd.commit");
+        std::fs::create_dir_all(memory_path.parent().unwrap()).unwrap();
+        let memory_data = pattern(192 * 1024, 61);
+        let expected_memory = descriptor(&memory_data);
+        std::fs::write(&memory_path, &memory_data).unwrap();
+        let manifest = write_store_manifest_with_rootfs(
+            root.path(),
+            &memory_path,
+            &expected_memory,
+            b"placeholder-rootfs",
+        );
+        let captured = root.path().join("captured.commit");
+        write_dense_layer(&captured, 0x66).await;
+        let write_config = |layer: &Path| {
+            std::fs::write(
+                &manifest.rootfs.image_config_path,
+                format!(r#"{{"lowers":[{{"file":"{}"}}]}}"#, layer.display()),
+            )
+            .unwrap();
+        };
+        let capture_mode = SnapshotCaptureMode::ForPublication {
+            repository: Arc::new(raw_oss_repository(&fake, "p")),
+        };
+        write_config(&captured);
+        let guard = start_disk_layer_upload(LayerRole::Rootfs, &capture_mode, &captured)
+            .await
+            .expect("the first capture uploads early");
+        let first = store_snapshot(&repository, &SnapshotPublishMetadata::mock(), &manifest)
+            .await
+            .expect("first publication");
+        drop(guard);
+
+        let adopted = root.path().join("adopted.commit");
+        std::fs::hard_link(&captured, &adopted).unwrap();
+        std::fs::remove_file(&captured).unwrap();
+        write_config(&adopted);
+        crate::digest::reset_hash_computations_for(&adopted);
+        assert!(
+            start_disk_layer_upload(LayerRole::Rootfs, &capture_mode, &adopted)
+                .await
+                .is_none(),
+            "a layer already published starts no early upload"
+        );
+        let second = store_snapshot(&repository, &SnapshotPublishMetadata::mock(), &manifest)
+            .await
+            .expect("second publication");
+
+        assert_eq!(second.rootfs_layers, first.rootfs_layers);
+        assert_eq!(second.layers_uploaded, 0);
+        assert_eq!(crate::digest::hash_computations_for(&adopted), 0);
     }
 }

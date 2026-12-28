@@ -495,11 +495,16 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                                     reused = stored.reused,
                                     "disk layer stored from an upload started during capture"
                                 );
-                                layers.push(OverlaybdLayerRef::Managed(ManagedLayer {
+                                let layer = ManagedLayer {
                                     digest: stored.digest.sha256,
                                     size: stored.digest.size,
                                     uuid,
-                                }));
+                                };
+                                self.remember_published(
+                                    layer_file_id(&canonical, LayerExport::Direct)?,
+                                    &layer,
+                                );
+                                layers.push(OverlaybdLayerRef::Managed(layer));
                                 continue;
                             }
                             Ok(crate::repository::EarlyUploadOutcome::Fallback { reason }) => {
@@ -908,11 +913,10 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         Ok(Some(layer))
     }
 
-    /// Raw layers are already recognized by their capture descriptor.
+    /// Raw layers are remembered too: a sealed disk layer has no capture
+    /// descriptor to be recognized by.
     fn remember_published(&self, file: LayerFileId, layer: &ManagedLayer) {
-        if !matches!(self.compression, OverlaybdCompactOutput::Raw) {
-            PublishedLayers::shared().remember(file, self.compression, layer.clone());
-        }
+        PublishedLayers::shared().remember(file, self.compression, layer.clone());
     }
 
     /// The layer's digest and size describe exactly the prepared (possibly
