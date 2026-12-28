@@ -1329,7 +1329,9 @@ mod tests {
             &expected_memory,
             b"placeholder-rootfs",
         );
-        let captured = root.path().join("captured.commit");
+        // Only this file name marks a delta sealed by the runtime.
+        let captured = root.path().join("captured").join("snapshot.commit");
+        std::fs::create_dir_all(captured.parent().unwrap()).unwrap();
         write_dense_layer(&captured, 0x66).await;
         let write_config = |layer: &Path| {
             std::fs::write(
@@ -1350,7 +1352,8 @@ mod tests {
             .expect("first publication");
         drop(guard);
 
-        let adopted = root.path().join("adopted.commit");
+        let adopted = root.path().join("adopted").join("snapshot.commit");
+        std::fs::create_dir_all(adopted.parent().unwrap()).unwrap();
         std::fs::hard_link(&captured, &adopted).unwrap();
         std::fs::remove_file(&captured).unwrap();
         write_config(&adopted);
