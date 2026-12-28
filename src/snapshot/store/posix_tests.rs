@@ -12,11 +12,13 @@ use overlaybd::virtual_file::VirtualFile;
 use overlaybd::zfile::{is_zfile, CompressArgs, CompressOptions, ZFileCompactWriter};
 use tempfile::TempDir;
 
+use crate::cfg::OverlaybdCompressionAlgorithm;
 use crate::digest::FileDigest;
+use crate::overlaybd::OverlaybdCompactOutput;
 use crate::repository::backends::PosixFsRepository;
-use crate::repository::{BlobKey, LayerRole};
+use crate::repository::{BlobKey, LayerDigestExpectation, LayerRole};
 use crate::snapshot::mock::write_mock_built_artifacts;
-use crate::snapshot::store::store_snapshot;
+use crate::snapshot::store::{store_snapshot, LayerStore};
 use crate::snapshot::{
     CommittedAttachedDrive, SnapshotId, SnapshotPublishMetadata, SNAPSHOT_ARTIFACT_LAYOUT,
 };
@@ -196,20 +198,19 @@ async fn store_snapshot_uses_declared_local_layer_descriptor() {
     let local_dir = tempdir.path().join("local");
     let (rootfs_lower, _, manifest) =
         write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
-    // Deliberately not the content digest: this verifies that descriptor
-    // backed import trusts the descriptor instead of re-hashing the file.
-    let declared_digest = "sha256:declared-rootfs";
+    let declared = FileDigest::describe_blocking(&rootfs_lower).expect("describe declared rootfs");
     fs::write(
         &manifest.rootfs.image_config_path,
         format!(
             r#"{{
   "repoBlobUrl": "",
-  "lowers": [{{ "file": "{}", "digest": "{}", "size": 10 }}],
+  "lowers": [{{ "file": "{}", "digest": "{}", "size": {} }}],
   "upper": {{}},
   "resultFile": ""
 }}"#,
             rootfs_lower.display(),
-            declared_digest
+            declared.sha256,
+            declared.size
         ),
     )
     .expect("write descriptor rootfs image config");
@@ -220,8 +221,8 @@ async fn store_snapshot_uses_declared_local_layer_descriptor() {
 
     match &built.rootfs_layers[0] {
         crate::snapshot::OverlaybdLayerRef::Managed(layer) => {
-            assert_eq!(layer.digest, declared_digest);
-            assert_eq!(layer.size, 10);
+            assert_eq!(layer.digest, declared.sha256);
+            assert_eq!(layer.size, declared.size);
             let path = layer_file(&layer.digest);
             assert!(tempdir.path().join(path).exists());
         }
@@ -229,6 +230,48 @@ async fn store_snapshot_uses_declared_local_layer_descriptor() {
             panic!("expected managed rootfs layer")
         }
     }
+}
+
+#[tokio::test]
+async fn store_snapshot_rejects_a_descriptor_whose_digest_diverges() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let repository = test_repository(tempdir.path());
+    let snapshot_id = SnapshotId::generate();
+    let local_dir = tempdir.path().join("local");
+    let (rootfs_lower, _, manifest) =
+        write_mock_built_artifacts(local_dir.as_path()).expect("mock built artifacts should write");
+    let size = fs::metadata(&rootfs_lower).expect("rootfs metadata").len();
+    let declared_digest = crate::digest::sha256_digest(b"not-the-file");
+    fs::write(
+        &manifest.rootfs.image_config_path,
+        format!(
+            r#"{{
+  "repoBlobUrl": "",
+  "lowers": [{{ "file": "{}", "digest": "{}", "size": {} }}],
+  "upper": {{}},
+  "resultFile": ""
+}}"#,
+            rootfs_lower.display(),
+            declared_digest,
+            size
+        ),
+    )
+    .expect("write divergent rootfs image config");
+
+    let err = store_snapshot(&repository, &metadata(&snapshot_id), &manifest)
+        .await
+        .expect_err("a diverging digest must fail the publication");
+    assert!(
+        matches!(
+            err,
+            crate::repository::RepositoryError::IntegrityMismatch { .. }
+        ),
+        "expected IntegrityMismatch, got {err:?}"
+    );
+    assert!(
+        !tempdir.path().join(layer_file(&declared_digest)).exists(),
+        "the final key must not exist after a digest mismatch"
+    );
 }
 
 #[tokio::test]
@@ -300,7 +343,7 @@ async fn store_snapshot_links_dense_exports_in_from_staging() {
     let staged = built
         .local_layers
         .iter()
-        .find(|upload| upload.digest() == layer.digest)
+        .find(|upload| upload.digest() == Some(layer.digest.as_str()))
         .expect("dense export kept for publication");
     let staging_dir = tempdir.path().join("staging");
     assert!(staged.path().starts_with(&staging_dir));
@@ -459,4 +502,211 @@ async fn store_snapshot_republish_reuses_every_managed_layer() {
         second.bytes_uploaded > 0,
         "the snapshot-scoped files are still written"
     );
+}
+
+/// A store that compresses what it publishes, as the OSS repository does.
+fn compressing_store(repository: &PosixFsRepository) -> LayerStore<'_, PosixFsRepository> {
+    let mut store = LayerStore::new(repository);
+    store.compression = OverlaybdCompactOutput::ZFile {
+        algorithm: OverlaybdCompressionAlgorithm::Lz4,
+        workers: 1,
+    };
+    store
+}
+
+/// Writes a sealed raw layer whose first page is filled with `byte`: a sparse
+/// one as a live delta leaves it, or a dense one as compaction does.
+async fn write_sealed_layer(path: &std::path::Path, byte: u8, sparse: bool) {
+    if sparse {
+        let data: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(path).expect("create layer"));
+        let layer = LSMTFile::create(data, None, 2 * 4096, true)
+            .await
+            .expect("create sparse layer");
+        layer.write_at(0, &[byte; 4096]).await.expect("write layer");
+        layer.close_seal().await.expect("seal layer");
+        return;
+    }
+    let data = Arc::new(LocalFile::new(path.with_extension("data")).expect("create layer data"));
+    let index = Arc::new(LocalFile::new(path.with_extension("index")).expect("create layer index"));
+    let layer = LSMTFile::create(data, Some(index), 2 * 4096, false)
+        .await
+        .expect("create dense layer");
+    layer.write_at(0, &[byte; 4096]).await.expect("write layer");
+    let output: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(path).expect("create layer"));
+    layer
+        .commit_with_args(CommitArgs::new(output))
+        .await
+        .expect("commit layer");
+}
+
+/// The next pause adopts the layer by hard link, under another path. Only a
+/// compression prepares an upload, so an empty list proves there was none.
+#[tokio::test]
+async fn a_published_layer_is_not_compressed_again_under_its_next_path() {
+    for sparse in [false, true] {
+        let tempdir = TempDir::new().expect("tempdir");
+        let repository = test_repository(&tempdir.path().join("repository"));
+        let captured = tempdir.path().join("captured.commit");
+        write_sealed_layer(&captured, 0x11, sparse).await;
+        let mut first = compressing_store(&repository);
+        let published = first
+            .store_descriptorless_layer(&captured, LayerRole::Rootfs)
+            .await
+            .expect("first publication");
+        assert_eq!((first.layers_uploaded, first.local_layers.len()), (1, 1));
+
+        let adopted = tempdir.path().join("adopted.commit");
+        fs::hard_link(&captured, &adopted).expect("adopt layer");
+        fs::remove_file(&captured).expect("drop the captured path");
+        let mut second = compressing_store(&repository);
+        let reused = second
+            .store_descriptorless_layer(&adopted, LayerRole::Rootfs)
+            .await
+            .expect("second publication");
+
+        assert_eq!(reused.digest, published.digest);
+        assert_eq!(reused.size, published.size);
+        assert_eq!(second.reused_digests, vec![published.digest]);
+        assert_eq!((second.layers_uploaded, second.bytes_uploaded), (0, 0));
+        assert!(second.local_layers.is_empty(), "nothing was compressed");
+    }
+}
+
+/// The collector may remove a layer between two publications.
+#[tokio::test]
+async fn a_published_layer_the_repository_lost_is_uploaded_again() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let root = tempdir.path().join("repository");
+    let repository = test_repository(&root);
+    let captured = tempdir.path().join("captured.commit");
+    write_sealed_layer(&captured, 0x22, false).await;
+    let published = compressing_store(&repository)
+        .store_layer(
+            &captured,
+            LayerDigestExpectation::Unknown,
+            LayerRole::Memory,
+        )
+        .await
+        .expect("first publication");
+    let stored = root.join(
+        BlobKey::Layer {
+            digest: published.digest.clone(),
+            role: LayerRole::Memory,
+        }
+        .posix_path(),
+    );
+    fs::remove_file(&stored).expect("collect the stored layer");
+
+    let mut second = compressing_store(&repository);
+    let again = second
+        .store_layer(
+            &captured,
+            LayerDigestExpectation::Unknown,
+            LayerRole::Memory,
+        )
+        .await
+        .expect("second publication");
+
+    assert_eq!(again.digest, published.digest);
+    assert_eq!((second.layers_uploaded, second.layers_reused), (1, 0));
+    assert!(stored.exists(), "the layer is stored again");
+}
+
+/// Compaction writes another file where the old one was.
+#[tokio::test]
+async fn another_file_under_a_published_path_is_compressed() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let repository = test_repository(&tempdir.path().join("repository"));
+    let layer = tempdir.path().join("layer.commit");
+    write_sealed_layer(&layer, 0x33, false).await;
+    let before = compressing_store(&repository)
+        .store_layer(&layer, LayerDigestExpectation::Unknown, LayerRole::Memory)
+        .await
+        .expect("first publication");
+    let compacted = tempdir.path().join("compacted.commit");
+    write_sealed_layer(&compacted, 0x44, false).await;
+    fs::rename(&compacted, &layer).expect("replace the layer");
+
+    let mut second = compressing_store(&repository);
+    let after = second
+        .store_layer(&layer, LayerDigestExpectation::Unknown, LayerRole::Memory)
+        .await
+        .expect("second publication");
+
+    assert_ne!(after.digest, before.digest);
+    assert_eq!((second.layers_uploaded, second.layers_reused), (1, 0));
+}
+
+struct CancelledEarlyUploadProbe {
+    path: PathBuf,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl crate::repository::EarlyUploadHandle for CancelledEarlyUploadProbe {
+    fn layer_path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    async fn complete(
+        &self,
+        _expectation: crate::repository::EarlyUploadExpectation,
+    ) -> crate::repository::RepositoryResult<crate::repository::EarlyUploadOutcome> {
+        panic!("publish compression must discard the early upload instead of completing it")
+    }
+
+    fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn publish_compression_discards_an_early_upload_and_publishes_the_compressed_layer() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let repository = test_repository(&tempdir.path().join("repository"));
+    let layer = tempdir.path().join("mem.commit");
+    write_sealed_layer(&layer, 0x33, false).await;
+    let raw_descriptor = FileDigest::describe_blocking(&layer).expect("describe raw layer");
+    let config = tempdir.path().join("mem_image.json");
+    fs::write(
+        &config,
+        format!(
+            r#"{{"lowers":[{{"file":"{}","digest":"{}","size":{}}}]}}"#,
+            layer.display(),
+            raw_descriptor.sha256,
+            raw_descriptor.size
+        ),
+    )
+    .expect("write memory config");
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let upload = crate::repository::InFlightLayerUpload::new(Arc::new(CancelledEarlyUploadProbe {
+        path: layer.clone(),
+        cancelled: Arc::clone(&cancelled),
+    }));
+    let guard = crate::snapshot::early_upload::EarlyUploadGuard::register(
+        crate::repository::LayerRole::Memory,
+        layer,
+        upload,
+    );
+
+    let mut store = compressing_store(&repository);
+    let layers = store
+        .store_memory_layers(&config)
+        .await
+        .expect("compressed publication must finish after discarding the early upload");
+    assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(layers.len(), 1);
+    assert_ne!(
+        layers[0].digest, raw_descriptor.sha256,
+        "the stored bytes are the compressed zfile bytes"
+    );
+    assert_eq!(store.layers_uploaded, 1);
+    assert!(store.bytes_uploaded > 0);
+    let stored_path = tempdir
+        .path()
+        .join("repository")
+        .join(layer_file(&layers[0].digest));
+    assert!(stored_path.exists(), "compressed layer must be stored");
+    drop(guard);
 }

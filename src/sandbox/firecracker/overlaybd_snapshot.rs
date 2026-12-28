@@ -30,12 +30,17 @@ use uuid::Uuid;
 use super::process_vm_reader::ProcessVmReader;
 use crate::cfg::ConfigManager;
 use crate::overlaybd::{
-    compact_layers, compactable_allocated_bytes, compaction_transient_bytes, create_commit_args,
-    DeferredCompactionDescriptor, DeferredCompactionGate, DeferredCompactionState,
-    OverlaybdCompactOutput,
+    compact_layers, compactable_allocated_bytes, compaction_transient_bytes,
+    create_digesting_commit_args, DeferredCompactionDescriptor, DeferredCompactionGate,
+    DeferredCompactionState, OverlaybdCompactOutput,
 };
+use crate::repository::LayerRole;
 use crate::sandbox::ublk::{UblkDevice, UblkDeviceManager};
 use crate::sandbox::SandboxCaptureError;
+use crate::snapshot::early_upload::{
+    start_disk_layer_upload, start_memory_layer_upload, EarlyUploadGuard,
+};
+use crate::snapshot::SnapshotCaptureMode;
 
 /// Base budget of runtime-owned overlaybd snapshot lowers before compaction
 /// triggers; the effective budget shrinks as the stable prefix grows. Well
@@ -1863,9 +1868,11 @@ async fn capture_live_overlaybd_snapshot(
     Ok(LiveOverlaybdSnapshotState::Restacked(snapshot_layer_path))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn build_mem_snapshot_image_config(
     resume_mem_image_config_path: Option<&Path>,
     new_layer_path: &Path,
+    new_layer_descriptor: Option<&overlaybd::LayerDescriptor>,
     output_dir: &Path,
     memory_output: OverlaybdCompactOutput,
     limits: ChainLimits,
@@ -1874,7 +1881,7 @@ pub(super) async fn build_mem_snapshot_image_config(
 ) -> Result<(ImageConfig, Option<DeferredCompactionDescriptor>)> {
     let inherited_image_config =
         load_existing_image_config(resume_mem_image_config_path, "memory snapshot")?;
-    let new_layer = local_layer_config(new_layer_path);
+    let new_layer = local_layer_config_with_descriptor(new_layer_path, new_layer_descriptor);
     let rewritten = rewrite_lowers_with_runtime_roots(
         inherited_image_config.lowers,
         output_dir,
@@ -1934,6 +1941,17 @@ pub(super) struct RestackSnapshotDevice<'a> {
     /// worker. Only the persistent pause path sets it; a capture into a
     /// throwaway directory keeps the inline rewrite.
     pub(super) defer_compaction: bool,
+    /// Whether this capture may start early uploads of its sealed disk layers.
+    pub(super) capture_mode: &'a SnapshotCaptureMode,
+    /// Role the sealed layers of this device upload under.
+    pub(super) layer_role: LayerRole,
+}
+
+/// A staged disk snapshot config and the early uploads started for its local
+/// layers while the capture was still running.
+pub(super) struct StagedOverlaybdSnapshot {
+    pub(super) image_config_path: PathBuf,
+    pub(super) early_uploads: Vec<EarlyUploadGuard>,
 }
 
 /// Stage a persisted snapshot config from the current live overlaybd runtime.
@@ -1942,9 +1960,15 @@ pub(super) struct RestackSnapshotDevice<'a> {
 /// becomes the newest lower. Read-only runtimes skip the restack phase and
 /// only stage the persisted snapshot image config. The sealed layer always
 /// stays raw; compression, when enabled, happens once at publish time.
+///
+/// For a publication capture, the sealed layer starts streaming to the
+/// repository as soon as the restack finishes, and the other local lowers of
+/// the staged config follow while the caller captures memory. A compaction
+/// that swaps the sealed layer cancels that upload and keeps the
+/// upload-after-capture path.
 pub(super) async fn restack_snapshot_overlaybd_device(
     request: RestackSnapshotDevice<'_>,
-) -> Result<PathBuf> {
+) -> Result<StagedOverlaybdSnapshot> {
     let RestackSnapshotDevice {
         ublk_device,
         read_only,
@@ -1956,6 +1980,8 @@ pub(super) async fn restack_snapshot_overlaybd_device(
         runtime_owned_roots,
         compaction_view_bytes,
         defer_compaction,
+        capture_mode,
+        layer_role,
     } = request;
     tokio::fs::create_dir_all(output_dir)
         .await
@@ -2000,6 +2026,19 @@ pub(super) async fn restack_snapshot_overlaybd_device(
     )
     .await?;
 
+    let sealed_layer_path = live_snapshot.snapshot_layer_path().map(Path::to_path_buf);
+    let publication_capture = matches!(capture_mode, SnapshotCaptureMode::ForPublication { .. });
+    let mut early_uploads = Vec::new();
+    if publication_capture {
+        if let Some(sealed_path) = sealed_layer_path.as_deref() {
+            if let Some(guard) =
+                start_disk_layer_upload(layer_role, capture_mode, sealed_path).await
+            {
+                early_uploads.push(guard);
+            }
+        }
+    }
+
     let staged_snapshot = stage_overlaybd_snapshot_from_live_runtime(
         live_runtime_image_config_path,
         output_dir,
@@ -2013,9 +2052,95 @@ pub(super) async fn restack_snapshot_overlaybd_device(
     )
     .await;
 
-    live_snapshot.finish_staging(staged_snapshot)
+    let image_config_path = live_snapshot.finish_staging(staged_snapshot)?;
+    if publication_capture {
+        start_staged_disk_layer_uploads(
+            &image_config_path,
+            sealed_layer_path.as_deref(),
+            layer_role,
+            capture_mode,
+            &mut early_uploads,
+        )
+        .await?;
+    }
+
+    Ok(StagedOverlaybdSnapshot {
+        image_config_path,
+        early_uploads,
+    })
 }
 
+/// Starts early uploads for the local layers of a staged disk snapshot config.
+///
+/// `sealed_layer_path` is the layer this pause sealed. When the staged config
+/// no longer names it, compaction replaced it and the publication must take the
+/// regular upload-after-capture path: the list is cleared, dropping the guard
+/// and cancelling the provisional upload. Otherwise the remaining local lowers
+/// start their own uploads; the sealed layer's upload was already started as
+/// soon as it was sealed.
+pub(super) async fn start_staged_disk_layer_uploads(
+    image_config_path: &Path,
+    sealed_layer_path: Option<&Path>,
+    layer_role: LayerRole,
+    capture_mode: &SnapshotCaptureMode,
+    early_uploads: &mut Vec<EarlyUploadGuard>,
+) -> Result<()> {
+    let image_config =
+        overlaybd::config::load_image_config(image_config_path).with_context(|| {
+            format!(
+                "load staged overlaybd snapshot config '{}'",
+                image_config_path.display()
+            )
+        })?;
+    let sealed_layer_preserved = sealed_layer_path.is_none_or(|sealed| {
+        image_config
+            .lowers
+            .iter()
+            .any(|lower| !lower.file.is_empty() && same_layer_path(Path::new(&lower.file), sealed))
+    });
+    if !sealed_layer_preserved {
+        if let Some(sealed) = sealed_layer_path {
+            debug!(
+                layer = %sealed.display(),
+                "chain compaction replaced the sealed disk layer; cancelling its early upload"
+            );
+        }
+        early_uploads.clear();
+        return Ok(());
+    }
+    for lower in &image_config.lowers {
+        if lower.file.is_empty() {
+            continue;
+        }
+        let layer_path = Path::new(&lower.file);
+        if sealed_layer_path.is_some_and(|sealed| same_layer_path(layer_path, sealed)) {
+            continue;
+        }
+        if let Some(guard) = start_disk_layer_upload(layer_role, capture_mode, layer_path).await {
+            early_uploads.push(guard);
+        }
+    }
+    Ok(())
+}
+
+fn same_layer_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Stages the rootfs (`snapshot.commit`) from the live runtime.
+///
+/// Unlike the memory layer, the rootfs file is the live upper the ublk daemon
+/// seals and renames (`ImageFile::create_snapshot_and_restack`), written over
+/// the VM lifetime in log-structured or sparse layout rather than by a single
+/// in-order capture writer. Once sealed, the file is complete and starts
+/// streaming to the repository while the caller captures memory; compaction
+/// that replaces the layer cancels that upload.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn restack_snapshot_overlaybd_rootfs(
     ublk_device: &UblkDevice,
@@ -2026,7 +2151,8 @@ pub(super) async fn restack_snapshot_overlaybd_rootfs(
     runtime_owned_roots: &[PathBuf],
     compaction_view_bytes: u64,
     defer_compaction: bool,
-) -> Result<PathBuf> {
+    capture_mode: &SnapshotCaptureMode,
+) -> Result<StagedOverlaybdSnapshot> {
     restack_snapshot_overlaybd_device(RestackSnapshotDevice {
         ublk_device,
         read_only,
@@ -2038,6 +2164,8 @@ pub(super) async fn restack_snapshot_overlaybd_rootfs(
         runtime_owned_roots,
         compaction_view_bytes,
         defer_compaction,
+        capture_mode,
+        layer_role: LayerRole::Rootfs,
     })
     .await
 }
@@ -2053,6 +2181,7 @@ pub(crate) const MEMORY_SNAPSHOT_DIRTY_RANGE_READ_FAILED: &str =
 /// pages. Bounded labels: no sandbox id.
 const MEMORY_SNAPSHOT_SKIPPED_BYTES: &str = "agentenv_memory_snapshot_skipped_bytes";
 
+#[allow(clippy::too_many_arguments)]
 async fn publish_memory_overlaybd_layer(
     src_layers: &[Arc<dyn VirtualFile>],
     mappings: &[SegmentMapping],
@@ -2061,14 +2190,29 @@ async fn publish_memory_overlaybd_layer(
     mode: OverlaybdCompactOutput,
     concurrency: usize,
     drop_page_cache: bool,
-) -> Result<CompactStats> {
+    capture_mode: &SnapshotCaptureMode,
+) -> Result<(
+    CompactStats,
+    crate::digest::PendingDigest,
+    Option<EarlyUploadGuard>,
+)> {
     let lower_tmp = output_path.with_extension("commit.tmp");
-    let build_result = async {
+    let early_upload = async {
         let output_file: Arc<dyn VirtualFile> = Arc::new(
             LocalFile::new(&lower_tmp)
                 .with_context(|| format!("create temp lower failed: {}", lower_tmp.display()))?,
         );
-        let commit_args = create_commit_args(output_file, mode, concurrency).await?;
+        let (commit_args, digest_writer) =
+            create_digesting_commit_args(output_file, &lower_tmp, mode, concurrency).await?;
+        let early_upload = start_memory_layer_upload(
+            capture_mode,
+            mode,
+            output_path,
+            &lower_tmp,
+            digest_writer.follower_signal(),
+            digest_writer.pending_digest(),
+        )
+        .await;
         // The pause reads dirty ranges from the live Firecracker process. A
         // guest page the host already discarded reads back as zeros, so
         // recording it as an unbacked zero segment keeps the layer content
@@ -2095,17 +2239,21 @@ async fn publish_memory_overlaybd_layer(
                     output_path.display()
                 )
             })?;
+        let pending = digest_writer.take_descriptor();
         if drop_page_cache {
-            drop_page_cache_after_write(output_path).await?;
+            if let Err(error) = drop_page_cache_after_write(output_path).await {
+                pending.cancel();
+                return Err(error);
+            }
         }
-        Ok(stats)
+        Ok((stats, pending, early_upload))
     }
     .await;
 
-    if build_result.is_err() {
+    if early_upload.is_err() {
         let _ = tokio::fs::remove_file(&lower_tmp).await;
     }
-    build_result
+    early_upload
 }
 
 /// Sync a sealed memory layer and tell the kernel its page cache can be
@@ -2219,7 +2367,13 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     output_dir: &Path,
     mode: OverlaybdCompactOutput,
     drop_page_cache: bool,
-) -> Result<(PathBuf, u64)> {
+    capture_mode: &SnapshotCaptureMode,
+) -> Result<(
+    PathBuf,
+    u64,
+    crate::digest::PendingDigest,
+    Option<EarlyUploadGuard>,
+)> {
     tokio::fs::create_dir_all(output_dir)
         .await
         .with_context(|| format!("create mem overlaybd dir: {}", output_dir.display()))?;
@@ -2228,7 +2382,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
     let (mappings, memory_size) = dirty_ranges_to_segment_mappings(dirty_ranges)?;
     let source_file: Arc<dyn VirtualFile> = Arc::new(ProcessVmReader::new(firecracker_pid));
     let src_layers = vec![source_file];
-    let stats = publish_memory_overlaybd_layer(
+    let (stats, descriptor, early_upload) = publish_memory_overlaybd_layer(
         &src_layers,
         &mappings,
         memory_size,
@@ -2236,9 +2390,12 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
         mode,
         DIRECT_MEMORY_SNAPSHOT_COMPACTION_CONCURRENCY,
         drop_page_cache,
+        capture_mode,
     )
     .await
     .context("compact dirty memory ranges as overlaybd layer")?;
+    // The digest is still being computed by the follower thread; callers that
+    // need the descriptor await it through the handle.
 
     metrics::histogram!(MEMORY_SNAPSHOT_SKIPPED_BYTES).record(stats.skipped_bytes as f64);
     tracing::info!(
@@ -2248,7 +2405,7 @@ pub(crate) async fn convert_dirty_memory_to_overlaybd(
         "memory snapshot skipped host-discarded pages"
     );
 
-    Ok((data_path, memory_size))
+    Ok((data_path, memory_size, descriptor, early_upload))
 }
 
 #[cfg(test)]
@@ -2260,6 +2417,8 @@ mod tests {
     use bytes::Bytes;
     use firecracker_client::models::DirtyMemoryRange;
     use serde_json::json;
+
+    use crate::digest::FileDigest;
 
     #[test]
     fn dirty_ranges_to_segment_mappings_splits_large_ranges() {
@@ -4016,9 +4175,14 @@ mod tests {
         let new_layer = temp.path().join("mem_overlaybd").join("overlaybd.commit");
         std::fs::create_dir_all(new_layer.parent().unwrap()).expect("create mem layer dir");
         std::fs::write(&new_layer, b"memory delta").expect("write mem layer");
+        let descriptor = overlaybd::LayerDescriptor {
+            digest: crate::digest::sha256_digest(b"memory delta"),
+            size: 12,
+        };
         let (image_config, deferred) = build_mem_snapshot_image_config(
             Some(&parent_config_path),
             &new_layer,
+            Some(&descriptor),
             temp.path(),
             OverlaybdCompactOutput::Raw,
             ChainLimits::disabled(),
@@ -4043,9 +4207,15 @@ mod tests {
             .all(|lower| lower.file.is_empty()));
         let latest = image_config.lowers.last().expect("latest mem lower");
         assert_eq!(PathBuf::from(&latest.file), new_layer);
-        assert!(latest.digest.is_empty());
-        assert_eq!(latest.size, 0);
+        assert_eq!(latest.digest, descriptor.digest);
+        assert_eq!(latest.size, descriptor.size);
         assert!(image_config.download_override.is_none());
+        // The serialized `mem_image.json` carries the same descriptor.
+        let serialized = serde_json::to_value(&image_config).expect("serialize mem image config");
+        let lowers = serialized["lowers"].as_array().expect("lowers array");
+        let last = lowers.last().expect("newest lower");
+        assert_eq!(last["digest"], descriptor.digest);
+        assert_eq!(last["size"], descriptor.size);
     }
 
     struct PatternSource {
@@ -4121,6 +4291,7 @@ mod tests {
             OverlaybdCompactOutput::Raw,
             1,
             false,
+            &SnapshotCaptureMode::LocalOnly,
         )
         .await
         .expect_err("copy failure should be returned");
@@ -4664,7 +4835,7 @@ mod tests {
         data.extend(std::iter::repeat_n(0u8, 4096));
         let source: Arc<dyn VirtualFile> = Arc::new(PatternSource { data });
 
-        let stats = publish_memory_overlaybd_layer(
+        let (stats, pending, _) = publish_memory_overlaybd_layer(
             &[source],
             &[SegmentMapping::new(0, 16, 0, false, 0)],
             16 * OVERLAYBD_ALIGNMENT,
@@ -4672,10 +4843,18 @@ mod tests {
             OverlaybdCompactOutput::Raw,
             1,
             false,
+            &SnapshotCaptureMode::LocalOnly,
         )
         .await
         .expect("publish memory layer");
+        let descriptor = pending.resolve().await.expect("resolve memory digest");
 
+        assert_eq!(
+            descriptor,
+            FileDigest::describe(&output)
+                .await
+                .expect("describe output")
+        );
         assert_eq!(stats.skipped_bytes, 4096);
         assert_eq!(stats.written_bytes, 4096);
 
@@ -4706,6 +4885,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_digest_matches_described_layer_and_fills_the_new_mem_lower() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = temp.path().join("mem_overlaybd").join("overlaybd.commit");
+        std::fs::create_dir_all(output.parent().expect("parent")).expect("create dir");
+        let data: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        let source: Arc<dyn VirtualFile> = Arc::new(PatternSource { data });
+
+        for mode in [
+            OverlaybdCompactOutput::Raw,
+            OverlaybdCompactOutput::ZFile {
+                algorithm: crate::cfg::OverlaybdCompressionAlgorithm::Lz4,
+                workers: 1,
+            },
+        ] {
+            let (_stats, pending, _) = publish_memory_overlaybd_layer(
+                std::slice::from_ref(&source),
+                &[SegmentMapping::new(0, 16, 0, false, 0)],
+                16 * OVERLAYBD_ALIGNMENT,
+                &output,
+                mode,
+                2,
+                false,
+                &SnapshotCaptureMode::LocalOnly,
+            )
+            .await
+            .expect("publish memory layer");
+            let descriptor = pending.resolve().await.expect("resolve memory digest");
+
+            let described = FileDigest::describe(&output)
+                .await
+                .expect("describe generated file");
+            assert_eq!(
+                descriptor, described,
+                "the capture descriptor must describe the generated layer ({mode:?})"
+            );
+
+            let layer_descriptor = overlaybd::LayerDescriptor {
+                digest: descriptor.sha256.clone(),
+                size: descriptor.size,
+            };
+            let (image_config, _deferred) = build_mem_snapshot_image_config(
+                None,
+                &output,
+                Some(&layer_descriptor),
+                temp.path(),
+                mode,
+                ChainLimits::disabled(),
+                &[],
+                false,
+            )
+            .await
+            .expect("build memory image config");
+            let latest = image_config.lowers.last().expect("new memory lower");
+            assert_eq!(latest.digest, descriptor.sha256);
+            assert_eq!(latest.size, descriptor.size);
+            let serialized = serde_json::to_value(&image_config).expect("serialize mem config");
+            let json_lower = serialized["lowers"]
+                .as_array()
+                .expect("lowers array")
+                .last()
+                .expect("newest lower");
+            assert_eq!(json_lower["digest"], descriptor.sha256);
+            assert_eq!(json_lower["size"], descriptor.size);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_digest_does_not_delay_memory_capture() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = temp.path().join("memory.commit");
+        let blocks = 16383u32;
+        let bytes = u64::from(blocks) * OVERLAYBD_ALIGNMENT;
+        let data: Vec<u8> = (0..bytes as usize)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let source: Arc<dyn VirtualFile> = Arc::new(PatternSource { data });
+
+        crate::digest::set_test_digest_delay(std::time::Duration::from_millis(25));
+        let started = std::time::Instant::now();
+        let (_stats, pending, _) = publish_memory_overlaybd_layer(
+            &[source],
+            &[SegmentMapping::new(0, blocks, 0, false, 0)],
+            bytes,
+            &output,
+            OverlaybdCompactOutput::Raw,
+            2,
+            false,
+            &SnapshotCaptureMode::LocalOnly,
+        )
+        .await
+        .expect("publish memory layer");
+        let capture_elapsed = started.elapsed();
+        crate::digest::clear_test_digest_delay();
+
+        // On the serial path the 32 KiB writes each slept 25 ms (~6.4 s).
+        assert!(
+            capture_elapsed < std::time::Duration::from_millis(500),
+            "capture must not wait for the slow digest, took {capture_elapsed:?}"
+        );
+        assert!(
+            !pending.is_ready() || capture_elapsed < std::time::Duration::from_millis(500),
+            "the digest runs on its own thread"
+        );
+        let descriptor = pending.resolve().await.expect("resolve digest");
+        assert_eq!(
+            descriptor,
+            FileDigest::describe(&output)
+                .await
+                .expect("describe output")
+        );
+    }
+
+    #[tokio::test]
     async fn drop_page_cache_after_write_keeps_the_layer_readable() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("memory.commit");
@@ -4723,5 +5015,91 @@ mod tests {
             payload,
             "the eviction hint must never change what a read returns"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_that_replaces_the_sealed_layer_cancels_its_early_upload() {
+        use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
+        use crate::repository::backends::oss::fake_gcs::FakeGcs;
+        use crate::repository::backends::oss::{OssClient, OssRepository};
+        use object_store_operator::GcsAuth;
+
+        let fake = FakeGcs::start().await;
+        let client = OssClient::new_gcs(
+            "snapshots".to_string(),
+            fake.endpoint.clone(),
+            "p".to_string(),
+            GcsAuth::Anonymous,
+        );
+        let repository = Arc::new(OssRepository::new(
+            Arc::new(client),
+            SnapshotImageStoragePolicy::ObjectStorage,
+            &SnapshotPublishCompressionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        ));
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sealed = temp.path().join("snapshot.commit");
+        tokio::fs::write(&sealed, vec![0x11u8; 256 * 1024])
+            .await
+            .expect("write sealed layer");
+        let compacted = temp.path().join("managed-base.commit");
+        tokio::fs::write(&compacted, vec![0x22u8; 256 * 1024])
+            .await
+            .expect("write compacted layer");
+        let config_path = temp.path().join("image.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "lowers": [{ "file": compacted.display().to_string() }]
+            }))
+            .expect("serialize staged config"),
+        )
+        .expect("write staged config");
+
+        let capture_mode = SnapshotCaptureMode::ForPublication { repository };
+        let guard = start_disk_layer_upload(LayerRole::Rootfs, &capture_mode, &sealed)
+            .await
+            .expect("early disk upload starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !fake
+            .object_names()
+            .iter()
+            .any(|name| name.contains("staging-layers/"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "disk early upload must reach staging before cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let mut early_uploads = vec![guard];
+        start_staged_disk_layer_uploads(
+            &config_path,
+            Some(&sealed),
+            LayerRole::Rootfs,
+            &capture_mode,
+            &mut early_uploads,
+        )
+        .await
+        .expect("start staged disk uploads");
+        assert!(
+            early_uploads.is_empty(),
+            "a compaction that swaps the sealed layer cancels its early upload"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fake
+            .object_names()
+            .iter()
+            .any(|name| name.contains("staging-layers/") || name.contains("managed-layers/"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the provisional upload and its staging object must be removed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 }

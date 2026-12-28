@@ -25,10 +25,12 @@ use super::overlaybd_snapshot::{
 use super::pool::{warm_stdio_paths, FirecrackerPool};
 use super::resources::SandboxResources;
 use super::FirecrackerInstance;
+use crate::repository::LayerRole;
 use crate::sandbox::custom_extension::{
     CustomExtensionClient, CustomExtensionHookGuard, CustomExtensionParams,
 };
-use crate::snapshot::SandboxSnapshotManifest;
+use crate::snapshot::early_upload::EarlyUploadGuard;
+use crate::snapshot::{SandboxSnapshotManifest, SnapshotCaptureMode};
 
 use crate::cfg::ConfigManager;
 use crate::overlaybd::OverlaybdCompactOutput;
@@ -251,6 +253,9 @@ pub struct FirecrackerCaptureArtifacts {
     snapshot_config: FirecrackerSnapshotConfig,
     snapshot_dir: PathBuf,
     snapshot_root: Arc<PersistentSnapshotRootGuard>,
+    /// Keeps the early layer uploads registered until publication claims them;
+    /// dropping the capture before publication cancels and cleans them.
+    _early_uploads: Vec<EarlyUploadGuard>,
 }
 
 #[derive(Clone, Debug)]
@@ -303,11 +308,13 @@ impl FirecrackerCaptureArtifacts {
         snapshot_config: FirecrackerSnapshotConfig,
         snapshot_dir: PathBuf,
         snapshot_root: Arc<PersistentSnapshotRootGuard>,
+        early_uploads: Vec<EarlyUploadGuard>,
     ) -> Self {
         Self {
             snapshot_config,
             snapshot_dir,
             snapshot_root,
+            _early_uploads: early_uploads,
         }
     }
 
@@ -454,14 +461,20 @@ impl SandboxBackend for FirecrackerSandbox {
         Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
     }
 
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot(
+        &mut self,
+        capture_mode: SnapshotCaptureMode,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         let live_snapshot_root = self
             .live_snapshot_root()
             .await
             .map_err(SandboxCaptureError::from)?;
         let snapshot_dir = live_snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (snapshot_config, manifest) = match self.pause_to_dir(&snapshot_dir).await {
+        let (snapshot_config, manifest, early_upload) = match self
+            .pause_to_dir_with_compaction(&snapshot_dir, false, capture_mode)
+            .await
+        {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return self
@@ -475,7 +488,12 @@ impl SandboxBackend for FirecrackerSandbox {
 
         Ok(CapturedSandboxSnapshot::new(
             manifest,
-            FirecrackerCaptureArtifacts::new(snapshot_config, snapshot_dir, live_snapshot_root),
+            FirecrackerCaptureArtifacts::new(
+                snapshot_config,
+                snapshot_dir,
+                live_snapshot_root,
+                early_upload,
+            ),
         ))
     }
 
@@ -1220,7 +1238,9 @@ impl FirecrackerSandbox {
         &mut self,
         snapshot_dir: &Path,
     ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
-        self.pause_to_dir_with_compaction(snapshot_dir, false).await
+        self.pause_to_dir_with_compaction(snapshot_dir, false, SnapshotCaptureMode::LocalOnly)
+            .await
+            .map(|(snapshot, manifest, _)| (snapshot, manifest))
     }
 
     /// Pause into a persisted generation, leaving a byte-triggered compaction to
@@ -1229,14 +1249,21 @@ impl FirecrackerSandbox {
         &mut self,
         snapshot_dir: &Path,
     ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
-        self.pause_to_dir_with_compaction(snapshot_dir, true).await
+        self.pause_to_dir_with_compaction(snapshot_dir, true, SnapshotCaptureMode::LocalOnly)
+            .await
+            .map(|(snapshot, manifest, _)| (snapshot, manifest))
     }
 
     async fn pause_to_dir_with_compaction(
         &mut self,
         snapshot_dir: &Path,
         defer_compaction: bool,
-    ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
+        capture_mode: SnapshotCaptureMode,
+    ) -> Result<(
+        FirecrackerSnapshotConfig,
+        SandboxSnapshotManifest,
+        Vec<EarlyUploadGuard>,
+    )> {
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
         if self.has_writable_persistent_volumes() {
             let envd = self
@@ -1251,7 +1278,9 @@ impl FirecrackerSandbox {
             .await
             .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
 
-        let snapshot_result = self.snapshot_to_dir(snapshot_dir, defer_compaction).await;
+        let snapshot_result = self
+            .snapshot_to_dir(snapshot_dir, defer_compaction, &capture_mode)
+            .await;
         match snapshot_result {
             Ok(snapshot) => Ok(snapshot),
             Err(err) => {
@@ -1274,7 +1303,12 @@ impl FirecrackerSandbox {
         &self,
         snapshot_dir: &Path,
         defer_compaction: bool,
-    ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
+        capture_mode: &SnapshotCaptureMode,
+    ) -> Result<(
+        FirecrackerSnapshotConfig,
+        SandboxSnapshotManifest,
+        Vec<EarlyUploadGuard>,
+    )> {
         // `snapshot_dir` is the exact directory this pause adopts its lowers
         // into (`inherited-layers/` for memory, `rootfs/inherited-layers/` for
         // the rootfs). Naming it as a runtime-owned root ties the classification
@@ -1282,11 +1316,76 @@ impl FirecrackerSandbox {
         // resolved tree that can point at another home.
         let runtime_owned_roots = self.runtime_owned_roots(Some(snapshot_dir));
         let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
+        let mut early_uploads = Vec::new();
+        // The VM is paused, so its disk layers no longer change. For a
+        // publication capture, seal them first and start streaming each sealed
+        // file so disk and memory uploads overlap instead of running in
+        // sequence.
+        let captured_disks = if matches!(capture_mode, SnapshotCaptureMode::ForPublication { .. }) {
+            let (base_rootfs_path, rootfs_virtual_size, rootfs_uploads) = self
+                .snapshot_rootfs_to_dir(
+                    snapshot_dir,
+                    defer_compaction,
+                    capture_mode,
+                    &runtime_owned_roots,
+                )
+                .await?;
+            early_uploads.extend(rootfs_uploads);
+            let snapshot_extra_drives = self
+                .snapshot_extra_drives(
+                    snapshot_dir,
+                    defer_compaction,
+                    capture_mode,
+                    &mut early_uploads,
+                )
+                .await
+                .context("snapshot extra drives to persistent dir")?;
+            Some((base_rootfs_path, rootfs_virtual_size, snapshot_extra_drives))
+        } else {
+            None
+        };
         // Local layers are always captured raw; when enabled, compression
         // happens once at publish time under `[snapshot.publish_compression]`.
-        let (mem_layer_path, mem_virtual_size) = self
-            .snapshot_memory_to_overlaybd(&vm_state_path, snapshot_dir, OverlaybdCompactOutput::Raw)
+        let (mem_layer_path, mem_virtual_size, mem_layer_digest, mut early_upload) = self
+            .snapshot_memory_to_overlaybd(
+                &vm_state_path,
+                snapshot_dir,
+                OverlaybdCompactOutput::Raw,
+                capture_mode,
+            )
             .await?;
+        let pending_mem_digest = crate::digest::PendingDigestGuard::new(mem_layer_digest);
+        // When the digest is already available, write it straight into the
+        // config. Otherwise mark the new lower with its size and an empty
+        // digest; publishing or resuming completes it before reading.
+        let (mem_layer_descriptor, pending_mem_layer) =
+            match pending_mem_digest.pending().try_descriptor() {
+                Some(descriptor) => (
+                    overlaybd::LayerDescriptor {
+                        digest: descriptor.sha256,
+                        size: descriptor.size,
+                    },
+                    false,
+                ),
+                None => {
+                    let size = tokio::fs::metadata(&mem_layer_path)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "read captured memory layer metadata '{}'",
+                                mem_layer_path.display()
+                            )
+                        })?
+                        .len();
+                    (
+                        overlaybd::LayerDescriptor {
+                            digest: String::new(),
+                            size,
+                        },
+                        true,
+                    )
+                }
+            };
 
         // Build the memory image config: collect parent layers, make runtime
         // lowers local to this snapshot dir, and compact only if the layer
@@ -1300,6 +1399,7 @@ impl FirecrackerSandbox {
         let (mem_image_config, deferred_mem_compaction) = build_mem_snapshot_image_config(
             resume_mem_image_config_path,
             &mem_layer_path,
+            Some(&mem_layer_descriptor),
             snapshot_dir,
             OverlaybdCompactOutput::Raw,
             ChainLimits {
@@ -1325,6 +1425,26 @@ impl FirecrackerSandbox {
                 mem_image_config_path.display()
             )
         })?;
+        // Compaction can replace the appended layer with a merged one; then the
+        // capture digest no longer describes the lower named by the config.
+        let captured_layer_published = mem_image_config
+            .lowers
+            .iter()
+            .any(|lower| lower.file == mem_layer_path.display().to_string() && lower.size > 0);
+        if !captured_layer_published {
+            // The compacted config no longer names the layer the early upload
+            // was following; stop it and remove its provisional object.
+            early_upload = None;
+        }
+        if let Some(guard) = early_upload.take() {
+            early_uploads.push(guard);
+        }
+        let pending_mem_layer = pending_mem_layer
+            && mem_image_config.lowers.iter().any(|lower| {
+                lower.file == mem_layer_path.display().to_string()
+                    && lower.digest.is_empty()
+                    && lower.size > 0
+            });
         // Only after the config is durable: the worker swaps the config the
         // descriptor names.
         if let Some(descriptor) = deferred_mem_compaction.as_ref() {
@@ -1339,59 +1459,30 @@ impl FirecrackerSandbox {
             runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
         };
 
-        let (base_rootfs_path, rootfs_virtual_size) = if self.uses_overlaybd_ublk() {
-            let overlaybd_source = self
-                .launch
-                .common()
-                .ublk_config
-                .as_ref()
-                .map(|config| match &config.backend {
-                    UblkBackend::Overlaybd(source) => source,
-                })
-                .context("overlaybd snapshot requires overlaybd-backed ublk config")?;
-            let rootfs_runtime = self
-                .resources
-                .rootfs_runtime
-                .as_ref()
-                .context("overlaybd snapshot requires an active ublk device")?;
-            // The relative bound is computed once from the guest disk the pause
-            // is capturing: a small, measured multiple of it, never the absolute
-            // ceiling that only bounds the reclaimable part.
-            let size = self
-                .snapshot_rootfs_virtual_size()
-                .context("persist rootfs virtual size for snapshot")?;
-            let rootfs_limits = ChainLimits {
-                reclaimable_ceiling: self.chain_bytes_ceiling,
-                whole_chain_ceiling: u64::from(self.rootfs_chain_disk_multiple)
-                    .saturating_mul(size),
-            };
-            let rootfs_image_path = restack_snapshot_overlaybd_rootfs(
-                &rootfs_runtime.device,
-                overlaybd_source.read_only,
-                &rootfs_runtime.image_config_path,
-                snapshot_dir,
-                rootfs_limits,
-                &runtime_owned_roots,
-                size,
-                defer_compaction,
-            )
-            .await
-            .context("snapshot overlaybd runtime state to persistent dir")?;
-            (rootfs_image_path, size)
-        } else {
-            let rootfs_path = snapshot_dir.join(ROOTFS_DRIVE_PATH);
-            // Preserve the writable disk state alongside the snapshot.
-            let current_rootfs = self.work_dir.path().join(ROOTFS_DRIVE_PATH);
-            copy_cow(&current_rootfs, &rootfs_path).await?;
-            let size = self
-                .snapshot_rootfs_virtual_size()
-                .context("persist rootfs virtual size for snapshot")?;
-            (rootfs_path, size)
+        let (base_rootfs_path, rootfs_virtual_size, snapshot_extra_drives) = match captured_disks {
+            Some(captured) => captured,
+            None => {
+                let (base_rootfs_path, rootfs_virtual_size, rootfs_uploads) = self
+                    .snapshot_rootfs_to_dir(
+                        snapshot_dir,
+                        defer_compaction,
+                        capture_mode,
+                        &runtime_owned_roots,
+                    )
+                    .await?;
+                early_uploads.extend(rootfs_uploads);
+                let snapshot_extra_drives = self
+                    .snapshot_extra_drives(
+                        snapshot_dir,
+                        defer_compaction,
+                        capture_mode,
+                        &mut early_uploads,
+                    )
+                    .await
+                    .context("snapshot extra drives to persistent dir")?;
+                (base_rootfs_path, rootfs_virtual_size, snapshot_extra_drives)
+            }
         };
-        let snapshot_extra_drives = self
-            .snapshot_extra_drives(snapshot_dir, defer_compaction)
-            .await
-            .context("snapshot extra drives to persistent dir")?;
         let mut snapshot_common = self.launch.common().clone();
         snapshot_common.network_policy = self.current_network_policy.clone();
         snapshot_common.custom_extension_params = self.current_custom_extension_params.clone();
@@ -1431,13 +1522,83 @@ impl FirecrackerSandbox {
         let manifest = manifest_from_snapshot_config(&snapshot)
             .context("build firecracker snapshot manifest")?;
 
+        let pending_digest = pending_mem_digest.disarm();
+        if pending_mem_layer {
+            crate::snapshot::pending_capture::register_pending_capture_digest(
+                snapshot.mem_overlaybd_config.image_config_path.clone(),
+                mem_layer_path.clone(),
+                pending_digest,
+            );
+        } else {
+            pending_digest.cancel();
+        }
+
         debug!(
             vm_state_path = %snapshot.vm_state_path.display(),
             mem_image_config_path = %snapshot.mem_overlaybd_config.image_config_path.display(),
             rootfs_path = ?snapshot.common.rootfs_image_config.as_ref().map(|rootfs| &rootfs.image_config_path),
             "persistent snapshot created"
         );
-        Ok((snapshot, manifest))
+        Ok((snapshot, manifest, early_uploads))
+    }
+
+    async fn snapshot_rootfs_to_dir(
+        &self,
+        snapshot_dir: &Path,
+        defer_compaction: bool,
+        capture_mode: &SnapshotCaptureMode,
+        runtime_owned_roots: &[PathBuf],
+    ) -> Result<(PathBuf, u64, Vec<EarlyUploadGuard>)> {
+        if self.uses_overlaybd_ublk() {
+            let overlaybd_source = self
+                .launch
+                .common()
+                .ublk_config
+                .as_ref()
+                .map(|config| match &config.backend {
+                    UblkBackend::Overlaybd(source) => source,
+                })
+                .context("overlaybd snapshot requires overlaybd-backed ublk config")?;
+            let rootfs_runtime = self
+                .resources
+                .rootfs_runtime
+                .as_ref()
+                .context("overlaybd snapshot requires an active ublk device")?;
+            // The relative bound is computed once from the guest disk the pause
+            // is capturing: a small, measured multiple of it, never the absolute
+            // ceiling that only bounds the reclaimable part.
+            let size = self
+                .snapshot_rootfs_virtual_size()
+                .context("persist rootfs virtual size for snapshot")?;
+            let rootfs_limits = ChainLimits {
+                reclaimable_ceiling: self.chain_bytes_ceiling,
+                whole_chain_ceiling: u64::from(self.rootfs_chain_disk_multiple)
+                    .saturating_mul(size),
+            };
+            let staged = restack_snapshot_overlaybd_rootfs(
+                &rootfs_runtime.device,
+                overlaybd_source.read_only,
+                &rootfs_runtime.image_config_path,
+                snapshot_dir,
+                rootfs_limits,
+                runtime_owned_roots,
+                size,
+                defer_compaction,
+                capture_mode,
+            )
+            .await
+            .context("snapshot overlaybd runtime state to persistent dir")?;
+            Ok((staged.image_config_path, size, staged.early_uploads))
+        } else {
+            let rootfs_path = snapshot_dir.join(ROOTFS_DRIVE_PATH);
+            // Preserve the writable disk state alongside the snapshot.
+            let current_rootfs = self.work_dir.path().join(ROOTFS_DRIVE_PATH);
+            copy_cow(&current_rootfs, &rootfs_path).await?;
+            let size = self
+                .snapshot_rootfs_virtual_size()
+                .context("persist rootfs virtual size for snapshot")?;
+            Ok((rootfs_path, size, Vec::new()))
+        }
     }
 
     async fn snapshot_memory_to_overlaybd(
@@ -1445,7 +1606,13 @@ impl FirecrackerSandbox {
         vm_state_path: &Path,
         snapshot_dir: &Path,
         memory_output: OverlaybdCompactOutput,
-    ) -> Result<(PathBuf, u64)> {
+        capture_mode: &SnapshotCaptureMode,
+    ) -> Result<(
+        PathBuf,
+        u64,
+        crate::digest::PendingDigest,
+        Option<EarlyUploadGuard>,
+    )> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
         self.fc_instance
@@ -1463,6 +1630,7 @@ impl FirecrackerSandbox {
             ConfigManager::global_config()
                 .memory_snapshot
                 .drop_page_cache_after_write,
+            capture_mode,
         )
         .await
         .context("convert dirty memory ranges to overlaybd layer")
@@ -2122,6 +2290,14 @@ impl FirecrackerSandbox {
             .as_ref()
             .context("snapshot rootfs image config is missing")?;
         self.current_rootfs_virtual_size = Some(rootfs_virtual_size);
+
+        // A local resume must never read a mem_image.json whose new memory
+        // lower is still waiting for its capture digest.
+        crate::snapshot::pending_capture::complete_incomplete_mem_image_config(
+            &config.mem_overlaybd_config.image_config_path,
+        )
+        .await
+        .context("complete pending memory capture digest before local resume")?;
 
         self.adopt_warm_firecracker(&config.common);
 
@@ -2844,6 +3020,8 @@ impl FirecrackerSandbox {
         &self,
         snapshot_dir: &Path,
         defer_compaction: bool,
+        capture_mode: &SnapshotCaptureMode,
+        early_uploads: &mut Vec<EarlyUploadGuard>,
     ) -> Result<Vec<ExtraDrive>> {
         let extra_drives = &self.launch.common().extra_drives;
         if extra_drives.is_empty() {
@@ -2878,27 +3056,29 @@ impl FirecrackerSandbox {
             // joins the runtime-owned roots for the same reason the pause's
             // snapshot dir does.
             let runtime_owned_roots = self.runtime_owned_roots(Some(&output_dir));
-            let snapshot_image_config_path =
-                restack_snapshot_overlaybd_device(RestackSnapshotDevice {
-                    ublk_device: &runtime.device,
-                    read_only: drive.read_only(),
-                    live_runtime_image_config_path: &runtime.image_config_path,
-                    output_dir: &output_dir,
-                    snapshot_layer_file_name: &snapshot_layer_file_name,
-                    kind: "drive",
-                    limits: ChainLimits {
-                        reclaimable_ceiling: self.chain_bytes_ceiling,
-                        whole_chain_ceiling: 0,
-                    },
-                    runtime_owned_roots: &runtime_owned_roots,
-                    compaction_view_bytes: runtime.actual_virtual_size,
-                    defer_compaction,
-                })
-                .await
-                .with_context(|| format!("snapshot extra drive '{}'", drive.drive_id()))?;
+            let staged = restack_snapshot_overlaybd_device(RestackSnapshotDevice {
+                ublk_device: &runtime.device,
+                read_only: drive.read_only(),
+                live_runtime_image_config_path: &runtime.image_config_path,
+                output_dir: &output_dir,
+                snapshot_layer_file_name: &snapshot_layer_file_name,
+                kind: "drive",
+                limits: ChainLimits {
+                    reclaimable_ceiling: self.chain_bytes_ceiling,
+                    whole_chain_ceiling: 0,
+                },
+                runtime_owned_roots: &runtime_owned_roots,
+                compaction_view_bytes: runtime.actual_virtual_size,
+                defer_compaction,
+                capture_mode,
+                layer_role: LayerRole::AttachedDrive,
+            })
+            .await
+            .with_context(|| format!("snapshot extra drive '{}'", drive.drive_id()))?;
+            early_uploads.extend(staged.early_uploads);
             snapped.push(
                 drive
-                    .with_image_config_path(snapshot_image_config_path)
+                    .with_image_config_path(staged.image_config_path)
                     .try_with_virtual_size(runtime.actual_virtual_size)?,
             );
         }
@@ -2922,6 +3102,7 @@ impl FirecrackerSandbox {
             extra_drives.len(),
             self.resources.extra_drive_runtimes.len()
         );
+        let local_only_capture = SnapshotCaptureMode::LocalOnly;
 
         for (drive, runtime) in extra_drives
             .iter()
@@ -2951,6 +3132,8 @@ impl FirecrackerSandbox {
                 // The freeze/seal path is a capture step with no paused record
                 // naming the generation, so its rewrite stays inline.
                 defer_compaction: false,
+                capture_mode: &local_only_capture,
+                layer_role: LayerRole::AttachedDrive,
             })
             .await
             .with_context(|| format!("snapshot persistent volume '{}'", drive.drive_id()))?;
