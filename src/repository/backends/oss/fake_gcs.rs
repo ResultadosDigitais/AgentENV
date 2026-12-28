@@ -41,7 +41,6 @@ struct Inner {
     requests: Vec<String>,
     fail_copies: bool,
     fail_uploads: bool,
-    discard_uploads: bool,
     upload_delay: Option<std::time::Duration>,
 }
 
@@ -107,12 +106,6 @@ impl FakeGcs {
     /// capture disk.
     pub(crate) fn set_upload_delay(&self, delay: Option<std::time::Duration>) {
         self.inner.lock().unwrap().upload_delay = delay;
-    }
-
-    /// Drops uploaded bytes instead of retaining them, for large measurement
-    /// runs that only need the request path and timing.
-    pub(crate) fn set_discard_uploads(&self, discard: bool) {
-        self.inner.lock().unwrap().discard_uploads = discard;
     }
 }
 
@@ -257,13 +250,8 @@ async fn handle(State(inner): State<Arc<Mutex<Inner>>>, request: Request<Body>) 
                 return error(StatusCode::PRECONDITION_FAILED, "conditionNotMet");
             }
             inner.generation += 1;
-            let data = if inner.discard_uploads {
-                Bytes::new()
-            } else {
-                body
-            };
             let object = Object {
-                data,
+                data: body,
                 generation: inner.generation,
                 updated: now_rfc3339(),
             };
@@ -423,12 +411,10 @@ fn multipart(
             else {
                 return error(StatusCode::BAD_REQUEST, "uploadId and partNumber");
             };
-            let discard = inner.discard_uploads;
             let Some(upload) = inner.uploads.get_mut(upload_id) else {
                 return error(StatusCode::NOT_FOUND, "no such upload");
             };
             let part: usize = part.parse().unwrap_or(0);
-            let body = if discard { Bytes::new() } else { body };
             upload.parts.insert(part, body);
             Response::builder()
                 .status(StatusCode::OK)
