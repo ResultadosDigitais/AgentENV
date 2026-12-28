@@ -2075,9 +2075,11 @@ pub(super) async fn restack_snapshot_overlaybd_device(
 /// `sealed_layer_path` is the layer this pause sealed. When the staged config
 /// no longer names it, compaction replaced it and the publication must take the
 /// regular upload-after-capture path: the list is cleared, dropping the guard
-/// and cancelling the provisional upload. Otherwise the remaining local lowers
-/// start their own uploads; the sealed layer's upload was already started as
-/// soon as it was sealed.
+/// and cancelling the provisional upload. Otherwise only local lowers without
+/// a known digest start their own uploads (the sealed layer's upload was
+/// already started as soon as it was sealed). A local lower with a known
+/// digest follows the regular publication path, which checks `layer_is_present`
+/// before uploading and reuses the stored layer.
 pub(super) async fn start_staged_disk_layer_uploads(
     image_config_path: &Path,
     sealed_layer_path: Option<&Path>,
@@ -2114,6 +2116,12 @@ pub(super) async fn start_staged_disk_layer_uploads(
         }
         let layer_path = Path::new(&lower.file);
         if sealed_layer_path.is_some_and(|sealed| same_layer_path(layer_path, sealed)) {
+            continue;
+        }
+        // A lower with a known descriptor is already stored in most pauses;
+        // the regular publication probes the repository and reuses it, so an
+        // early upload here would re-send the whole layer.
+        if !lower.digest.is_empty() && lower.size > 0 {
             continue;
         }
         if let Some(guard) = start_disk_layer_upload(layer_role, capture_mode, layer_path).await {
@@ -5101,5 +5109,143 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn inherited_layer_with_known_digest_is_not_early_uploaded_and_is_reused() {
+        use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
+        use crate::repository::backends::oss::fake_gcs::FakeGcs;
+        use crate::repository::backends::oss::{OssClient, OssRepository};
+        use crate::repository::{LayerDigestExpectation, LayerRole, Repository};
+        use crate::snapshot::mock::write_mock_built_artifacts;
+        use crate::snapshot::store::store_snapshot;
+        use crate::snapshot::{SnapshotId, SnapshotPublishMetadata};
+        use object_store_operator::GcsAuth;
+
+        let fake = FakeGcs::start().await;
+        let client = OssClient::new_gcs(
+            "snapshots".to_string(),
+            fake.endpoint.clone(),
+            "p".to_string(),
+            GcsAuth::Anonymous,
+        );
+        let repository: Arc<dyn Repository> = Arc::new(OssRepository::new(
+            Arc::new(client),
+            SnapshotImageStoragePolicy::ObjectStorage,
+            &SnapshotPublishCompressionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        ));
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local_dir = temp.path().join("local");
+        let (_, _, manifest) =
+            write_mock_built_artifacts(&local_dir).expect("mock built artifacts");
+
+        let inherited = temp.path().join("inherited.commit");
+        tokio::fs::write(&inherited, vec![0x33u8; 128 * 1024])
+            .await
+            .expect("write inherited layer");
+        let inherited_descriptor =
+            FileDigest::describe_blocking(&inherited).expect("describe inherited layer");
+        let stored = repository
+            .put_layer_file(
+                LayerRole::Rootfs,
+                &inherited,
+                LayerDigestExpectation::Known(inherited_descriptor.clone()),
+            )
+            .await
+            .expect("store inherited layer");
+        assert_eq!(
+            stored.digest, inherited_descriptor,
+            "the inherited layer must already be stored in the repository"
+        );
+
+        let sealed =
+            seal_raw_test_layer(temp.path(), "snapshot", 8192, &[(0, 0x44), (4096, 0x44)]).await;
+        let sealed_descriptor =
+            FileDigest::describe_blocking(&sealed).expect("describe sealed layer");
+        let config_path = manifest.rootfs.image_config_path.clone();
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "lowers": [
+                    {
+                        "file": inherited.display().to_string(),
+                        "digest": inherited_descriptor.sha256,
+                        "size": inherited_descriptor.size,
+                    },
+                    { "file": sealed.display().to_string() },
+                ]
+            }))
+            .expect("serialize rootfs config"),
+        )
+        .expect("write rootfs config");
+
+        let capture_mode = SnapshotCaptureMode::ForPublication {
+            repository: Arc::clone(&repository),
+        };
+        let guard = start_disk_layer_upload(LayerRole::Rootfs, &capture_mode, &sealed)
+            .await
+            .expect("sealed layer early upload starts");
+        let mut early_uploads = vec![guard];
+        start_staged_disk_layer_uploads(
+            &config_path,
+            Some(&sealed),
+            LayerRole::Rootfs,
+            &capture_mode,
+            &mut early_uploads,
+        )
+        .await
+        .expect("start staged disk uploads");
+        // Negative control: the previous behavior also started an upload for
+        // the inherited layer, so both assertions below fail (two guards and
+        // the inherited path present in the registry).
+        assert_eq!(
+            early_uploads.len(),
+            1,
+            "only the layer sealed in this capture starts an early upload"
+        );
+        assert!(
+            !crate::snapshot::early_upload::has_early_layer_upload(&inherited),
+            "the inherited layer with a known digest must not start an early upload"
+        );
+
+        let built = store_snapshot(
+            repository.as_ref(),
+            &SnapshotPublishMetadata {
+                id: SnapshotId::generate(),
+                ..SnapshotPublishMetadata::mock()
+            },
+            &manifest,
+        )
+        .await
+        .expect("store snapshot");
+        assert_eq!(
+            built.layers_reused, 1,
+            "the inherited layer must be counted as reused"
+        );
+        assert_eq!(
+            built.reused_digests,
+            vec![inherited_descriptor.sha256.clone()]
+        );
+        let managed: Vec<&str> = built
+            .rootfs_layers
+            .iter()
+            .map(|layer| match layer {
+                crate::snapshot::OverlaybdLayerRef::Managed(managed) => managed.digest.as_str(),
+                crate::snapshot::OverlaybdLayerRef::External(_) => {
+                    panic!("expected managed rootfs layers")
+                }
+            })
+            .collect();
+        assert_eq!(
+            managed,
+            vec![
+                inherited_descriptor.sha256.as_str(),
+                sealed_descriptor.sha256.as_str(),
+            ]
+        );
+        drop(early_uploads);
     }
 }
