@@ -636,3 +636,73 @@ async fn another_file_under_a_published_path_is_compressed() {
     assert_ne!(after.digest, before.digest);
     assert_eq!((second.layers_uploaded, second.layers_reused), (1, 0));
 }
+
+struct CancelledEarlyUploadProbe {
+    path: PathBuf,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl crate::repository::EarlyUploadHandle for CancelledEarlyUploadProbe {
+    fn layer_path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    async fn complete(
+        &self,
+        _expectation: crate::repository::EarlyUploadExpectation,
+    ) -> crate::repository::RepositoryResult<crate::repository::EarlyUploadOutcome> {
+        panic!("publish compression must discard the early upload instead of completing it")
+    }
+
+    fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn publish_compression_discards_an_early_upload_and_publishes_the_compressed_layer() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let repository = test_repository(&tempdir.path().join("repository"));
+    let layer = tempdir.path().join("mem.commit");
+    write_sealed_layer(&layer, 0x33, false).await;
+    let raw_descriptor = FileDigest::describe_blocking(&layer).expect("describe raw layer");
+    let config = tempdir.path().join("mem_image.json");
+    fs::write(
+        &config,
+        format!(
+            r#"{{"lowers":[{{"file":"{}","digest":"{}","size":{}}}]}}"#,
+            layer.display(),
+            raw_descriptor.sha256,
+            raw_descriptor.size
+        ),
+    )
+    .expect("write memory config");
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let upload = crate::repository::InFlightLayerUpload::new(Arc::new(CancelledEarlyUploadProbe {
+        path: layer.clone(),
+        cancelled: Arc::clone(&cancelled),
+    }));
+    let guard = crate::snapshot::early_upload::EarlyUploadGuard::register(layer, upload);
+
+    let mut store = compressing_store(&repository);
+    let layers = store
+        .store_memory_layers(&config)
+        .await
+        .expect("compressed publication must finish after discarding the early upload");
+    assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(layers.len(), 1);
+    assert_ne!(
+        layers[0].digest, raw_descriptor.sha256,
+        "the stored bytes are the compressed zfile bytes"
+    );
+    assert_eq!(store.layers_uploaded, 1);
+    assert!(store.bytes_uploaded > 0);
+    let stored_path = tempdir
+        .path()
+        .join("repository")
+        .join(layer_file(&layers[0].digest));
+    assert!(stored_path.exists(), "compressed layer must be stored");
+    drop(guard);
+}

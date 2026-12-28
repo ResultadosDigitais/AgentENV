@@ -2236,7 +2236,15 @@ impl Sandboxes<()> for ApiImpl {
             }
             SandboxState::Running => {
                 let capture = match timer
-                    .time("capture", self.orchestrator.capture_snapshot(sandbox_id))
+                    .time(
+                        "capture",
+                        self.orchestrator.capture_snapshot(
+                            sandbox_id,
+                            crate::snapshot::SnapshotCaptureMode::ForPublication {
+                                repository: self.repository(),
+                            },
+                        ),
+                    )
                     .await
                 {
                     Ok(capture) => capture,

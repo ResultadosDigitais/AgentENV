@@ -28,7 +28,8 @@ use super::FirecrackerInstance;
 use crate::sandbox::custom_extension::{
     CustomExtensionClient, CustomExtensionHookGuard, CustomExtensionParams,
 };
-use crate::snapshot::SandboxSnapshotManifest;
+use crate::snapshot::early_upload::EarlyUploadGuard;
+use crate::snapshot::{SandboxSnapshotManifest, SnapshotCaptureMode};
 
 use crate::cfg::ConfigManager;
 use crate::overlaybd::OverlaybdCompactOutput;
@@ -251,6 +252,9 @@ pub struct FirecrackerCaptureArtifacts {
     snapshot_config: FirecrackerSnapshotConfig,
     snapshot_dir: PathBuf,
     snapshot_root: Arc<PersistentSnapshotRootGuard>,
+    /// Keeps the early memory-layer upload registered until publication claims
+    /// it; dropping the capture before publication cancels and cleans it.
+    _early_upload: Option<EarlyUploadGuard>,
 }
 
 #[derive(Clone, Debug)]
@@ -303,11 +307,13 @@ impl FirecrackerCaptureArtifacts {
         snapshot_config: FirecrackerSnapshotConfig,
         snapshot_dir: PathBuf,
         snapshot_root: Arc<PersistentSnapshotRootGuard>,
+        early_upload: Option<EarlyUploadGuard>,
     ) -> Self {
         Self {
             snapshot_config,
             snapshot_dir,
             snapshot_root,
+            _early_upload: early_upload,
         }
     }
 
@@ -454,14 +460,20 @@ impl SandboxBackend for FirecrackerSandbox {
         Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
     }
 
-    async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+    async fn snapshot(
+        &mut self,
+        capture_mode: SnapshotCaptureMode,
+    ) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
         let live_snapshot_root = self
             .live_snapshot_root()
             .await
             .map_err(SandboxCaptureError::from)?;
         let snapshot_dir = live_snapshot_root.path().join(Uuid::now_v7().to_string());
 
-        let (snapshot_config, manifest) = match self.pause_to_dir(&snapshot_dir).await {
+        let (snapshot_config, manifest, early_upload) = match self
+            .pause_to_dir_with_compaction(&snapshot_dir, false, capture_mode)
+            .await
+        {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return self
@@ -475,7 +487,12 @@ impl SandboxBackend for FirecrackerSandbox {
 
         Ok(CapturedSandboxSnapshot::new(
             manifest,
-            FirecrackerCaptureArtifacts::new(snapshot_config, snapshot_dir, live_snapshot_root),
+            FirecrackerCaptureArtifacts::new(
+                snapshot_config,
+                snapshot_dir,
+                live_snapshot_root,
+                early_upload,
+            ),
         ))
     }
 
@@ -1220,7 +1237,9 @@ impl FirecrackerSandbox {
         &mut self,
         snapshot_dir: &Path,
     ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
-        self.pause_to_dir_with_compaction(snapshot_dir, false).await
+        self.pause_to_dir_with_compaction(snapshot_dir, false, SnapshotCaptureMode::LocalOnly)
+            .await
+            .map(|(snapshot, manifest, _)| (snapshot, manifest))
     }
 
     /// Pause into a persisted generation, leaving a byte-triggered compaction to
@@ -1229,14 +1248,21 @@ impl FirecrackerSandbox {
         &mut self,
         snapshot_dir: &Path,
     ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
-        self.pause_to_dir_with_compaction(snapshot_dir, true).await
+        self.pause_to_dir_with_compaction(snapshot_dir, true, SnapshotCaptureMode::LocalOnly)
+            .await
+            .map(|(snapshot, manifest, _)| (snapshot, manifest))
     }
 
     async fn pause_to_dir_with_compaction(
         &mut self,
         snapshot_dir: &Path,
         defer_compaction: bool,
-    ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
+        capture_mode: SnapshotCaptureMode,
+    ) -> Result<(
+        FirecrackerSnapshotConfig,
+        SandboxSnapshotManifest,
+        Option<EarlyUploadGuard>,
+    )> {
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
         if self.has_writable_persistent_volumes() {
             let envd = self
@@ -1251,7 +1277,9 @@ impl FirecrackerSandbox {
             .await
             .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
 
-        let snapshot_result = self.snapshot_to_dir(snapshot_dir, defer_compaction).await;
+        let snapshot_result = self
+            .snapshot_to_dir(snapshot_dir, defer_compaction, &capture_mode)
+            .await;
         match snapshot_result {
             Ok(snapshot) => Ok(snapshot),
             Err(err) => {
@@ -1274,7 +1302,12 @@ impl FirecrackerSandbox {
         &self,
         snapshot_dir: &Path,
         defer_compaction: bool,
-    ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
+        capture_mode: &SnapshotCaptureMode,
+    ) -> Result<(
+        FirecrackerSnapshotConfig,
+        SandboxSnapshotManifest,
+        Option<EarlyUploadGuard>,
+    )> {
         // `snapshot_dir` is the exact directory this pause adopts its lowers
         // into (`inherited-layers/` for memory, `rootfs/inherited-layers/` for
         // the rootfs). Naming it as a runtime-owned root ties the classification
@@ -1284,8 +1317,13 @@ impl FirecrackerSandbox {
         let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
         // Local layers are always captured raw; when enabled, compression
         // happens once at publish time under `[snapshot.publish_compression]`.
-        let (mem_layer_path, mem_virtual_size, mem_layer_digest) = self
-            .snapshot_memory_to_overlaybd(&vm_state_path, snapshot_dir, OverlaybdCompactOutput::Raw)
+        let (mem_layer_path, mem_virtual_size, mem_layer_digest, mut early_upload) = self
+            .snapshot_memory_to_overlaybd(
+                &vm_state_path,
+                snapshot_dir,
+                OverlaybdCompactOutput::Raw,
+                capture_mode,
+            )
             .await?;
         let pending_mem_digest = crate::digest::PendingDigestGuard::new(mem_layer_digest);
         // When the digest is already available, write it straight into the
@@ -1360,6 +1398,15 @@ impl FirecrackerSandbox {
         })?;
         // Compaction can replace the appended layer with a merged one; then the
         // capture digest no longer describes the lower named by the config.
+        let captured_layer_published = mem_image_config
+            .lowers
+            .iter()
+            .any(|lower| lower.file == mem_layer_path.display().to_string() && lower.size > 0);
+        if !captured_layer_published {
+            // The compacted config no longer names the layer the early upload
+            // was following; stop it and remove its provisional object.
+            early_upload = None;
+        }
         let pending_mem_layer = pending_mem_layer
             && mem_image_config.lowers.iter().any(|lower| {
                 lower.file == mem_layer_path.display().to_string()
@@ -1489,7 +1536,7 @@ impl FirecrackerSandbox {
             rootfs_path = ?snapshot.common.rootfs_image_config.as_ref().map(|rootfs| &rootfs.image_config_path),
             "persistent snapshot created"
         );
-        Ok((snapshot, manifest))
+        Ok((snapshot, manifest, early_upload))
     }
 
     async fn snapshot_memory_to_overlaybd(
@@ -1497,7 +1544,13 @@ impl FirecrackerSandbox {
         vm_state_path: &Path,
         snapshot_dir: &Path,
         memory_output: OverlaybdCompactOutput,
-    ) -> Result<(PathBuf, u64, crate::digest::PendingDigest)> {
+        capture_mode: &SnapshotCaptureMode,
+    ) -> Result<(
+        PathBuf,
+        u64,
+        crate::digest::PendingDigest,
+        Option<EarlyUploadGuard>,
+    )> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
         self.fc_instance
@@ -1515,6 +1568,7 @@ impl FirecrackerSandbox {
             ConfigManager::global_config()
                 .memory_snapshot
                 .drop_page_cache_after_write,
+            capture_mode,
         )
         .await
         .context("convert dirty memory ranges to overlaybd layer")

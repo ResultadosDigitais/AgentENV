@@ -1903,13 +1903,18 @@ where
     }
 
     /// Captures a snapshot of a running sandbox.
+    ///
+    /// `capture_mode` is the caller's explicit decision whether the capture is
+    /// only node-local or is followed by a publication that may stream the
+    /// memory layer while it is still being captured.
     pub async fn capture_snapshot(
         self: &Arc<Self>,
         sandbox_id: SandboxId,
+        capture_mode: crate::snapshot::SnapshotCaptureMode,
     ) -> Result<SnapshotCaptureResult> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("snapshot", sandbox_id, async move {
-            this.capture_snapshot_inner(sandbox_id).await
+            this.capture_snapshot_inner(sandbox_id, capture_mode).await
         })
         .await
     }
@@ -2039,12 +2044,13 @@ where
     async fn capture_snapshot_inner(
         self: Arc<Self>,
         sandbox_id: SandboxId,
+        capture_mode: crate::snapshot::SnapshotCaptureMode,
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
         let result = {
             let mut sandbox = handle.lock().await;
-            sandbox.snapshot().await
+            sandbox.snapshot(capture_mode).await
         };
         let captured_snapshot = match result {
             Ok(captured_snapshot) => captured_snapshot,

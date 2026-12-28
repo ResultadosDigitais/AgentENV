@@ -40,6 +40,8 @@ struct Inner {
     generation: u64,
     requests: Vec<String>,
     fail_copies: bool,
+    fail_uploads: bool,
+    upload_delay: Option<std::time::Duration>,
 }
 
 /// A running fake. Dropping it stops nothing: the server lives for the test
@@ -92,6 +94,18 @@ impl FakeGcs {
     /// streaming-copy fallback.
     pub(crate) fn set_fail_copy(&self, fail: bool) {
         self.inner.lock().unwrap().fail_copies = fail;
+    }
+
+    /// Makes upload requests fail, so a test can exercise the upload-error
+    /// fallback path.
+    pub(crate) fn set_fail_uploads(&self, fail: bool) {
+        self.inner.lock().unwrap().fail_uploads = fail;
+    }
+
+    /// Delays every upload request to model a slower network than the local
+    /// capture disk.
+    pub(crate) fn set_upload_delay(&self, delay: Option<std::time::Duration>) {
+        self.inner.lock().unwrap().upload_delay = delay;
     }
 }
 
@@ -196,6 +210,24 @@ async fn handle(State(inner): State<Arc<Mutex<Inner>>>, request: Request<Body>) 
         url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes())
             .into_owned()
             .collect();
+    let upload_request = (path.starts_with("/upload/storage/v1/b/")
+        && parts.method.as_str() == "POST")
+        || (path.starts_with('/')
+            && !path.starts_with("/upload/")
+            && !path.starts_with("/storage/")
+            && matches!(parts.method.as_str(), "POST" | "PUT"));
+    if upload_request {
+        let (delay, fail) = {
+            let guard = inner.lock().unwrap();
+            (guard.upload_delay, guard.fail_uploads)
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        if fail {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "injected upload failure");
+        }
+    }
     let mut inner = inner.lock().unwrap();
     inner.requests.push(format!(
         "{} {}?{}",

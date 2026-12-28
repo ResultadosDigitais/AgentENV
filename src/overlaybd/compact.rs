@@ -189,6 +189,17 @@ impl DigestingCompactWriter {
         self.pending.clone()
     }
 
+    /// Progress signal of the capture writer, shared with a second follower
+    /// that streams confirmed bytes to an early upload.
+    pub(crate) fn follower_signal(&self) -> Arc<FollowerSignal> {
+        Arc::clone(&self.signal)
+    }
+
+    /// The digest computation of this capture, without marking it finished.
+    pub(crate) fn pending_digest(&self) -> PendingDigest {
+        self.pending.clone()
+    }
+
     #[cfg(test)]
     fn pending_for_test(&self) -> PendingDigest {
         self.pending.clone()

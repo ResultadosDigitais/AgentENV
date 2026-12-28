@@ -452,6 +452,94 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                     sha256: layer.digest.clone(),
                 });
             let pending_marker = layer.digest.is_empty() && layer.size > 0;
+            let mut fallback_reason = "not_started";
+            if let Some(upload) = crate::snapshot::early_upload::take_early_layer_upload(layer_path)
+            {
+                if !matches!(self.compression, OverlaybdCompactOutput::Raw) {
+                    upload.cancel();
+                    fallback_reason = "publish_compression";
+                    info!(
+                        layer = %layer_path.display(),
+                        "publish compression is enabled; discarding the early memory layer upload"
+                    );
+                } else {
+                    let early_expectation = match &known {
+                        Some(descriptor) => {
+                            crate::repository::EarlyUploadExpectation::Known(descriptor.clone())
+                        }
+                        None if pending_marker => {
+                            crate::repository::EarlyUploadExpectation::Size(layer.size)
+                        }
+                        None => crate::repository::EarlyUploadExpectation::Unknown,
+                    };
+                    match upload.complete(early_expectation).await {
+                        Ok(crate::repository::EarlyUploadOutcome::Stored(stored)) => {
+                            let canonical = canonicalize(layer_path)?;
+                            crate::repository::validate_layer_file_size(
+                                &canonical,
+                                stored.digest.size,
+                            )?;
+                            let uuid = overlaybd_layer_uuid(&canonical);
+                            let prepared = prepare_layer_upload_with(
+                                &canonical,
+                                self.compression,
+                                LayerDigestExpectation::Known(stored.digest.clone()),
+                                || self.repository.staging_file(),
+                            )
+                            .await?;
+                            if stored.reused {
+                                self.layers_reused += 1;
+                                self.reused_digests.push(stored.digest.sha256.clone());
+                                debug!(
+                                    digest = %stored.digest.sha256,
+                                    "reusing managed layer stored during capture"
+                                );
+                            } else {
+                                self.bytes_uploaded += stored.digest.size;
+                                self.layers_uploaded += 1;
+                            }
+                            self.local_layers.push(prepared);
+                            if pending_marker {
+                                image_config.lowers[index].digest = stored.digest.sha256.clone();
+                                image_config.lowers[index].size = stored.digest.size;
+                                config_changed = true;
+                            }
+                            crate::snapshot::early_upload::record_memory_upload_path(
+                                "during_capture",
+                                "none",
+                            );
+                            info!(
+                                layer = %layer_path.display(),
+                                digest = %stored.digest.sha256,
+                                size_bytes = stored.digest.size,
+                                reused = stored.reused,
+                                "memory layer stored from an upload started during capture"
+                            );
+                            layers.push(ManagedLayer {
+                                digest: stored.digest.sha256,
+                                size: stored.digest.size,
+                                uuid,
+                            });
+                            continue;
+                        }
+                        Ok(crate::repository::EarlyUploadOutcome::Fallback { reason }) => {
+                            fallback_reason = reason;
+                            info!(
+                                layer = %layer_path.display(),
+                                reason,
+                                "early memory layer upload unusable; uploading after capture"
+                            );
+                        }
+                        Err(error) => {
+                            crate::snapshot::early_upload::record_memory_upload_path(
+                                "post_capture",
+                                "validation_error",
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             let mut pending_guard = None;
             let expectation = if let Some(descriptor) = known {
                 LayerDigestExpectation::Known(descriptor)
@@ -517,6 +605,10 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                 image_config.lowers[index].size = raw_descriptor.size;
                 config_changed = true;
             }
+            crate::snapshot::early_upload::record_memory_upload_path(
+                "post_capture",
+                fallback_reason,
+            );
             layers.push(stored_layer);
         }
         if config_changed {

@@ -82,6 +82,31 @@ impl OssRepository {
             },
         }
     }
+
+    /// Test entry point: same growing-file upload as the repository trait
+    /// method, with small multipart parts so a request reaches the store before
+    /// the capture finishes.
+    #[cfg(test)]
+    pub(crate) async fn start_growing_layer_upload_with_parts(
+        &self,
+        role: LayerRole,
+        layer_path: &Path,
+        source: crate::repository::GrowingLayerFile,
+        digest: crate::digest::PendingDigest,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<crate::repository::InFlightLayerUpload> {
+        self.client
+            .start_growing_layer_upload_with(
+                layer_path,
+                source,
+                digest,
+                layer_upload_artifact(role),
+                part_size,
+                concurrency,
+            )
+            .await
+    }
 }
 
 fn layer_upload_artifact(role: LayerRole) -> OssUploadArtifact {
@@ -194,6 +219,20 @@ impl Repository for OssRepository {
             .put_layer_file(source, layer_upload_artifact(role), expected)
             .await?;
         Ok(StoredLayerFile { digest, reused })
+    }
+
+    async fn start_growing_layer_upload(
+        &self,
+        role: LayerRole,
+        layer_path: &Path,
+        source: crate::repository::GrowingLayerFile,
+        digest: crate::digest::PendingDigest,
+    ) -> RepositoryResult<Option<crate::repository::InFlightLayerUpload>> {
+        let upload = self
+            .client
+            .start_growing_layer_upload(layer_path, source, digest, layer_upload_artifact(role))
+            .await?;
+        Ok(Some(upload))
     }
 
     fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {

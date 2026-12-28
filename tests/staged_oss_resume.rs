@@ -320,7 +320,13 @@ async fn staged_oss_publication_resumes_on_a_clean_node_with_process_memory_and_
         .await?;
     let long_running_pid = long_running.pid();
 
-    let captured = SandboxBackend::snapshot(&mut original).await?;
+    let captured = SandboxBackend::snapshot(
+        &mut original,
+        agentenv::snapshot::SnapshotCaptureMode::ForPublication {
+            repository: repository_check.clone(),
+        },
+    )
+    .await?;
     let record = publish_captured_snapshot_for_test(
         &snapshot_manager,
         &unique_alias_for_test("staged_oss_clean_node"),
