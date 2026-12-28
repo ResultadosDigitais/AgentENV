@@ -572,6 +572,42 @@ async fn a_published_layer_is_not_compressed_again_under_its_next_path() {
     }
 }
 
+/// Without compression the layer is recognized the same way: a sealed disk
+/// layer has no descriptor, so not knowing it means reading it whole again.
+#[tokio::test]
+async fn a_published_raw_layer_is_not_prepared_again_under_its_next_path() {
+    for sparse in [false, true] {
+        let tempdir = TempDir::new().expect("tempdir");
+        let repository = test_repository(&tempdir.path().join("repository"));
+        let captured = tempdir.path().join("captured.commit");
+        write_sealed_layer(&captured, 0x55, sparse).await;
+        let raw_store = || {
+            let mut store = LayerStore::new(&repository);
+            store.compression = OverlaybdCompactOutput::Raw;
+            store
+        };
+        let mut first = raw_store();
+        let published = first
+            .store_descriptorless_layer(&captured, LayerRole::Rootfs)
+            .await
+            .expect("first publication");
+        assert_eq!((first.layers_uploaded, first.local_layers.len()), (1, 1));
+
+        let adopted = tempdir.path().join("adopted.commit");
+        fs::hard_link(&captured, &adopted).expect("adopt layer");
+        fs::remove_file(&captured).expect("drop the captured path");
+        let mut second = raw_store();
+        let reused = second
+            .store_descriptorless_layer(&adopted, LayerRole::Rootfs)
+            .await
+            .expect("second publication");
+
+        assert_eq!(reused.digest, published.digest);
+        assert_eq!((second.layers_uploaded, second.layers_reused), (0, 1));
+        assert!(second.local_layers.is_empty(), "no upload was prepared");
+    }
+}
+
 /// The collector may remove a layer between two publications.
 #[tokio::test]
 async fn a_published_layer_the_repository_lost_is_uploaded_again() {

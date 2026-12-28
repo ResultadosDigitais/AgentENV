@@ -1,33 +1,35 @@
-//! Which compressed layer each local layer file was already published as.
+//! Which published layer each local layer file was already stored as.
 //!
-//! Local layers stay raw, and publication compresses them. The digest the
-//! repository is asked for belongs to the compressed bytes, so without this
-//! memory a layer had to be compressed again on every publication just to learn
+//! A sealed disk layer carries no digest, and a compressing publication stores
+//! bytes that differ from the local ones. Either way only reading the whole
+//! file tells which stored layer it is, so without this memory every
+//! publication read, and compressed or sent, each layer again just to learn
 //! that it was already stored: the cost of a pause grew with everything the
 //! sandbox had ever captured.
 //!
 //! A sealed layer is immutable, and the next pause adopts it by hard link. The
 //! key is therefore the identity of the file, never its path. The memory lives
-//! in the process: after a restart each layer is compressed once more.
+//! in the process: after a restart each layer is published once more.
 
 use std::collections::HashMap;
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::ManagedLayer;
 use crate::overlaybd::OverlaybdCompactOutput;
 
 /// Bounds the memory to a few MiB. Reaching it forgets everything, which only
-/// costs one more compression per layer still in use.
+/// costs one more publication per layer still in use.
 const MAX_ENTRIES: usize = 16 * 1024;
 
 /// How the bytes read from the local file became the bytes published.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum LayerExport {
-    /// The file itself was compressed.
+    /// The file itself, compressed or as it is.
     Direct,
-    /// The file is sparse and was rewritten densely before being compressed.
+    /// The file is sparse and was rewritten densely first.
     Dense,
 }
 
@@ -76,6 +78,17 @@ impl PublishedLayers {
             .get(file)
             .filter(|(published_with, _)| *published_with == compression)
             .map(|(_, layer)| layer.clone())
+    }
+
+    /// Whether the file at `path` was already published as it is.
+    pub(super) fn holds_raw(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|file| {
+            self.get(
+                &LayerFileId::new(&file, LayerExport::Direct),
+                OverlaybdCompactOutput::Raw,
+            )
+            .is_some()
+        })
     }
 
     pub(super) fn remember(
