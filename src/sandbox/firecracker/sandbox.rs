@@ -421,6 +421,48 @@ fn snapshot_config_for_fork(
     Ok(snapshot)
 }
 
+/// One ordered step of a pause capture, observed by tests as the single
+/// source of the capture order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePhase {
+    SaveState,
+    CaptureDisks,
+    CaptureMemory,
+}
+
+/// Outputs of the memory capture phase that the snapshot config still needs.
+struct CapturedMemory {
+    layer_path: PathBuf,
+    virtual_size: u64,
+    image_config_path: PathBuf,
+    pending_digest: crate::digest::PendingDigestGuard,
+    pending_layer: bool,
+}
+
+/// The mandatory order of a pause capture.
+///
+/// Pausing the VM only stops the vCPUs: pending block-device writes are
+/// completed and forced to disk by Firecracker's `prepare_save` when it saves
+/// the VM state, so the state must be saved before any disk is sealed. Sealing
+/// first would move in-flight writes to the new layer while the memory snapshot
+/// still records them as completed, leaving the restored disk inconsistent.
+/// Publication captures then seal the disks before reading dirty memory so both
+/// uploads overlap; local captures keep the previous state, memory, disk order.
+fn capture_phase_order(capture_mode: &SnapshotCaptureMode) -> [CapturePhase; 3] {
+    match capture_mode {
+        SnapshotCaptureMode::ForPublication { .. } => [
+            CapturePhase::SaveState,
+            CapturePhase::CaptureDisks,
+            CapturePhase::CaptureMemory,
+        ],
+        SnapshotCaptureMode::LocalOnly => [
+            CapturePhase::SaveState,
+            CapturePhase::CaptureMemory,
+            CapturePhase::CaptureDisks,
+        ],
+    }
+}
+
 #[async_trait]
 impl SandboxBackend for FirecrackerSandbox {
     fn envd(&self) -> Option<Arc<dyn crate::sandbox::EnvdApi>> {
@@ -1317,171 +1359,175 @@ impl FirecrackerSandbox {
         let runtime_owned_roots = self.runtime_owned_roots(Some(snapshot_dir));
         let vm_state_path = snapshot_dir.join(VM_STATE_FILE_NAME);
         let mut early_uploads = Vec::new();
-        // The VM is paused, so its disk layers no longer change. For a
-        // publication capture, seal them first and start streaming each sealed
-        // file so disk and memory uploads overlap instead of running in
-        // sequence.
-        let captured_disks = if matches!(capture_mode, SnapshotCaptureMode::ForPublication { .. }) {
-            let (base_rootfs_path, rootfs_virtual_size, rootfs_uploads) = self
-                .snapshot_rootfs_to_dir(
-                    snapshot_dir,
-                    defer_compaction,
-                    capture_mode,
-                    &runtime_owned_roots,
-                )
-                .await?;
-            early_uploads.extend(rootfs_uploads);
-            let snapshot_extra_drives = self
-                .snapshot_extra_drives(
-                    snapshot_dir,
-                    defer_compaction,
-                    capture_mode,
-                    &mut early_uploads,
-                )
-                .await
-                .context("snapshot extra drives to persistent dir")?;
-            Some((base_rootfs_path, rootfs_virtual_size, snapshot_extra_drives))
-        } else {
-            None
-        };
-        // Local layers are always captured raw; when enabled, compression
-        // happens once at publish time under `[snapshot.publish_compression]`.
-        let (mem_layer_path, mem_virtual_size, mem_layer_digest, mut early_upload) = self
-            .snapshot_memory_to_overlaybd(
-                &vm_state_path,
-                snapshot_dir,
-                OverlaybdCompactOutput::Raw,
-                capture_mode,
-            )
-            .await?;
-        let pending_mem_digest = crate::digest::PendingDigestGuard::new(mem_layer_digest);
-        // When the digest is already available, write it straight into the
-        // config. Otherwise mark the new lower with its size and an empty
-        // digest; publishing or resuming completes it before reading.
-        let (mem_layer_descriptor, pending_mem_layer) =
-            match pending_mem_digest.pending().try_descriptor() {
-                Some(descriptor) => (
-                    overlaybd::LayerDescriptor {
-                        digest: descriptor.sha256,
-                        size: descriptor.size,
-                    },
-                    false,
-                ),
-                None => {
-                    let size = tokio::fs::metadata(&mem_layer_path)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "read captured memory layer metadata '{}'",
-                                mem_layer_path.display()
-                            )
-                        })?
-                        .len();
-                    (
-                        overlaybd::LayerDescriptor {
-                            digest: String::new(),
-                            size,
-                        },
-                        true,
-                    )
+        let mut captured_disks: Option<(PathBuf, u64, Vec<ExtraDrive>)> = None;
+        let mut captured_memory: Option<CapturedMemory> = None;
+        // The phases run in the order `capture_phase_order` defines: saving the
+        // VM state always comes first so Firecracker's block devices flush and
+        // sync pending writes before any disk is sealed.
+        for phase in capture_phase_order(capture_mode) {
+            match phase {
+                CapturePhase::SaveState => {
+                    // Firecracker's block-device `prepare_save` flushes pending
+                    // writes only during this state save, so a disk must never
+                    // be sealed before it runs.
+                    self.fc_instance
+                        .create_state_only_snapshot(&vm_state_path)
+                        .await?;
                 }
-            };
+                CapturePhase::CaptureDisks => {
+                    let (base_rootfs_path, rootfs_virtual_size, rootfs_uploads) = self
+                        .snapshot_rootfs_to_dir(
+                            snapshot_dir,
+                            defer_compaction,
+                            capture_mode,
+                            &runtime_owned_roots,
+                        )
+                        .await?;
+                    early_uploads.extend(rootfs_uploads);
+                    let snapshot_extra_drives = self
+                        .snapshot_extra_drives(
+                            snapshot_dir,
+                            defer_compaction,
+                            capture_mode,
+                            &mut early_uploads,
+                        )
+                        .await
+                        .context("snapshot extra drives to persistent dir")?;
+                    captured_disks =
+                        Some((base_rootfs_path, rootfs_virtual_size, snapshot_extra_drives));
+                }
+                CapturePhase::CaptureMemory => {
+                    // Local layers are always captured raw; when enabled,
+                    // compression happens once at publish time under
+                    // `[snapshot.publish_compression]`.
+                    let (mem_layer_path, mem_virtual_size, mem_layer_digest, mut early_upload) =
+                        self.snapshot_memory_to_overlaybd(
+                            snapshot_dir,
+                            OverlaybdCompactOutput::Raw,
+                            capture_mode,
+                        )
+                        .await?;
+                    let pending_mem_digest =
+                        crate::digest::PendingDigestGuard::new(mem_layer_digest);
+                    // When the digest is already available, write it straight into
+                    // the config. Otherwise mark the new lower with its size and an
+                    // empty digest; publishing or resuming completes it before reading.
+                    let (mem_layer_descriptor, pending_mem_layer) =
+                        match pending_mem_digest.pending().try_descriptor() {
+                            Some(descriptor) => (
+                                overlaybd::LayerDescriptor {
+                                    digest: descriptor.sha256,
+                                    size: descriptor.size,
+                                },
+                                false,
+                            ),
+                            None => {
+                                let size = tokio::fs::metadata(&mem_layer_path)
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "read captured memory layer metadata '{}'",
+                                            mem_layer_path.display()
+                                        )
+                                    })?
+                                    .len();
+                                (
+                                    overlaybd::LayerDescriptor {
+                                        digest: String::new(),
+                                        size,
+                                    },
+                                    true,
+                                )
+                            }
+                        };
 
-        // Build the memory image config: collect parent layers, make runtime
-        // lowers local to this snapshot dir, and compact only if the layer
-        // count exceeds the configured maximum.
-        let resume_mem_image_config_path = match &self.launch {
-            LaunchMode::Resume(config) => {
-                Some(config.mem_overlaybd_config.image_config_path.as_path())
-            }
-            LaunchMode::Fresh(_) => None,
-        };
-        let (mem_image_config, deferred_mem_compaction) = build_mem_snapshot_image_config(
-            resume_mem_image_config_path,
-            &mem_layer_path,
-            Some(&mem_layer_descriptor),
-            snapshot_dir,
-            OverlaybdCompactOutput::Raw,
-            ChainLimits {
-                reclaimable_ceiling: self.chain_bytes_ceiling,
-                // The relative bound is the rootfs chain's invariant; a memory
-                // chain has no guest disk to be a multiple of.
-                whole_chain_ceiling: 0,
-            },
-            &runtime_owned_roots,
-            defer_compaction,
-        )
-        .await?;
-        let mem_image_config_path = snapshot_dir.join("mem_image.json");
-        tokio::fs::write(
-            &mem_image_config_path,
-            serde_json::to_vec_pretty(&mem_image_config)
-                .context("serialize mem image config for persistent dir")?,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "write mem image config to {}",
-                mem_image_config_path.display()
-            )
-        })?;
-        // Compaction can replace the appended layer with a merged one; then the
-        // capture digest no longer describes the lower named by the config.
-        let captured_layer_published = mem_image_config
-            .lowers
-            .iter()
-            .any(|lower| lower.file == mem_layer_path.display().to_string() && lower.size > 0);
-        if !captured_layer_published {
-            // The compacted config no longer names the layer the early upload
-            // was following; stop it and remove its provisional object.
-            early_upload = None;
-        }
-        if let Some(guard) = early_upload.take() {
-            early_uploads.push(guard);
-        }
-        let pending_mem_layer = pending_mem_layer
-            && mem_image_config.lowers.iter().any(|lower| {
-                lower.file == mem_layer_path.display().to_string()
-                    && lower.digest.is_empty()
-                    && lower.size > 0
-            });
-        // Only after the config is durable: the worker swaps the config the
-        // descriptor names.
-        if let Some(descriptor) = deferred_mem_compaction.as_ref() {
-            descriptor.write(&crate::overlaybd::DeferredCompactionDescriptor::path_in(
-                snapshot_dir,
-            ))?;
-        }
-
-        let mem_overlaybd_config = OverlaybdConfig {
-            image_config_path: mem_image_config_path,
-            read_only: true,
-            runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
-        };
-
-        let (base_rootfs_path, rootfs_virtual_size, snapshot_extra_drives) = match captured_disks {
-            Some(captured) => captured,
-            None => {
-                let (base_rootfs_path, rootfs_virtual_size, rootfs_uploads) = self
-                    .snapshot_rootfs_to_dir(
-                        snapshot_dir,
-                        defer_compaction,
-                        capture_mode,
-                        &runtime_owned_roots,
-                    )
-                    .await?;
-                early_uploads.extend(rootfs_uploads);
-                let snapshot_extra_drives = self
-                    .snapshot_extra_drives(
-                        snapshot_dir,
-                        defer_compaction,
-                        capture_mode,
-                        &mut early_uploads,
+                    // Build the memory image config: collect parent layers, make runtime
+                    // lowers local to this snapshot dir, and compact only if the layer
+                    // count exceeds the configured maximum.
+                    let resume_mem_image_config_path = match &self.launch {
+                        LaunchMode::Resume(config) => {
+                            Some(config.mem_overlaybd_config.image_config_path.as_path())
+                        }
+                        LaunchMode::Fresh(_) => None,
+                    };
+                    let (mem_image_config, deferred_mem_compaction) =
+                        build_mem_snapshot_image_config(
+                            resume_mem_image_config_path,
+                            &mem_layer_path,
+                            Some(&mem_layer_descriptor),
+                            snapshot_dir,
+                            OverlaybdCompactOutput::Raw,
+                            ChainLimits {
+                                reclaimable_ceiling: self.chain_bytes_ceiling,
+                                // The relative bound is the rootfs chain's invariant; a memory
+                                // chain has no guest disk to be a multiple of.
+                                whole_chain_ceiling: 0,
+                            },
+                            &runtime_owned_roots,
+                            defer_compaction,
+                        )
+                        .await?;
+                    let mem_image_config_path = snapshot_dir.join("mem_image.json");
+                    tokio::fs::write(
+                        &mem_image_config_path,
+                        serde_json::to_vec_pretty(&mem_image_config)
+                            .context("serialize mem image config for persistent dir")?,
                     )
                     .await
-                    .context("snapshot extra drives to persistent dir")?;
-                (base_rootfs_path, rootfs_virtual_size, snapshot_extra_drives)
+                    .with_context(|| {
+                        format!(
+                            "write mem image config to {}",
+                            mem_image_config_path.display()
+                        )
+                    })?;
+                    // Compaction can replace the appended layer with a merged one; then the
+                    // capture digest no longer describes the lower named by the config.
+                    let captured_layer_published = mem_image_config.lowers.iter().any(|lower| {
+                        lower.file == mem_layer_path.display().to_string() && lower.size > 0
+                    });
+                    if !captured_layer_published {
+                        // The compacted config no longer names the layer the early upload
+                        // was following; stop it and remove its provisional object.
+                        early_upload = None;
+                    }
+                    if let Some(guard) = early_upload.take() {
+                        early_uploads.push(guard);
+                    }
+                    let pending_mem_layer = pending_mem_layer
+                        && mem_image_config.lowers.iter().any(|lower| {
+                            lower.file == mem_layer_path.display().to_string()
+                                && lower.digest.is_empty()
+                                && lower.size > 0
+                        });
+                    // Only after the config is durable: the worker swaps the config the
+                    // descriptor names.
+                    if let Some(descriptor) = deferred_mem_compaction.as_ref() {
+                        descriptor.write(
+                            &crate::overlaybd::DeferredCompactionDescriptor::path_in(snapshot_dir),
+                        )?;
+                    }
+                    captured_memory = Some(CapturedMemory {
+                        layer_path: mem_layer_path,
+                        virtual_size: mem_virtual_size,
+                        image_config_path: mem_image_config_path,
+                        pending_digest: pending_mem_digest,
+                        pending_layer: pending_mem_layer,
+                    });
+                }
             }
+        }
+
+        let (base_rootfs_path, rootfs_virtual_size, snapshot_extra_drives) =
+            captured_disks.context("disk capture phase did not run")?;
+        let captured_memory = captured_memory.context("memory capture phase did not run")?;
+        let mem_layer_path = captured_memory.layer_path;
+        let mem_virtual_size = captured_memory.virtual_size;
+        let pending_mem_digest = captured_memory.pending_digest;
+        let pending_mem_layer = captured_memory.pending_layer;
+        let mem_overlaybd_config = OverlaybdConfig {
+            image_config_path: captured_memory.image_config_path,
+            read_only: true,
+            runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
         };
         let mut snapshot_common = self.launch.common().clone();
         snapshot_common.network_policy = self.current_network_policy.clone();
@@ -1601,9 +1647,12 @@ impl FirecrackerSandbox {
         }
     }
 
+    /// Converts the dirty memory ranges into the memory layer and may start its
+    /// early upload. The caller must have saved the VM state with
+    /// `create_state_only_snapshot` first: that save flushes pending disk writes
+    /// and writes `vm_state.bin`.
     async fn snapshot_memory_to_overlaybd(
         &self,
-        vm_state_path: &Path,
         snapshot_dir: &Path,
         memory_output: OverlaybdCompactOutput,
         capture_mode: &SnapshotCaptureMode,
@@ -1615,12 +1664,6 @@ impl FirecrackerSandbox {
     )> {
         let mem_overlaybd_dir = snapshot_dir.join("mem_overlaybd");
         let firecracker_pid = self.fc_instance.pid()?;
-        self.fc_instance
-            .create_state_only_snapshot(vm_state_path)
-            .await?;
-        // `vm_state.bin` now represents this paused VM state. Any later
-        // error aborts this direct snapshot attempt and is propagated to
-        // the lifecycle caller for recovery.
         let dirty_ranges = self.fc_instance.get_dirty_memory_ranges().await?;
         convert_dirty_memory_to_overlaybd(
             firecracker_pid,
@@ -3299,6 +3342,62 @@ mod tests {
             "0.1.0".to_string(),
             "user-image.json".into(),
         )
+    }
+
+    #[test]
+    fn publication_capture_saves_state_then_disks_then_memory() {
+        let repository: Arc<dyn crate::repository::Repository> =
+            Arc::new(crate::snapshot::mock::MockRepository);
+        let mode = SnapshotCaptureMode::ForPublication { repository };
+        assert_eq!(
+            capture_phase_order(&mode),
+            [
+                CapturePhase::SaveState,
+                CapturePhase::CaptureDisks,
+                CapturePhase::CaptureMemory,
+            ],
+            "publication capture must save state first, then seal disks, then capture memory"
+        );
+        // Negative control: the order from PR #49 (disk sealed before the
+        // state save that lives in the memory step) must fail the expected
+        // order.
+        let pr_49_order = [
+            CapturePhase::CaptureDisks,
+            CapturePhase::SaveState,
+            CapturePhase::CaptureMemory,
+        ];
+        assert_ne!(
+            capture_phase_order(&mode),
+            pr_49_order,
+            "the PR #49 order must be rejected: sealing a disk before the state save \
+             leaves in-flight writes out of the snapshot"
+        );
+    }
+
+    #[test]
+    fn local_only_capture_keeps_state_memory_disk_order() {
+        let mode = SnapshotCaptureMode::LocalOnly;
+        assert_eq!(
+            capture_phase_order(&mode),
+            [
+                CapturePhase::SaveState,
+                CapturePhase::CaptureMemory,
+                CapturePhase::CaptureDisks,
+            ],
+            "local-only capture must keep the state, memory, disk order"
+        );
+        // Negative control: the publication order (disk before memory) must
+        // fail the local-only order.
+        let publication_order = [
+            CapturePhase::SaveState,
+            CapturePhase::CaptureDisks,
+            CapturePhase::CaptureMemory,
+        ];
+        assert_ne!(
+            capture_phase_order(&mode),
+            publication_order,
+            "local-only capture must not seal disks before the memory capture"
+        );
     }
 
     #[test]
