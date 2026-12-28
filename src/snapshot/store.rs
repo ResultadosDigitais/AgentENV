@@ -314,6 +314,7 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         let Some(exporter) = exporter else {
             return self.store_disk_layers(image_config_path, role, false).await;
         };
+        self.cancel_early_uploads_for_image(image_config_path, role, "source_registry")?;
         match exporter
             .export(id, subject.clone(), image_config_path, config)
             .await
@@ -344,6 +345,40 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         }
     }
 
+    /// Cancels any early upload registered for the local lowers of one disk
+    /// image, removing its provisional object, so the caller falls back to the
+    /// regular upload-after-capture path.
+    fn cancel_early_uploads_for_image(
+        &self,
+        image_config_path: &Path,
+        role: LayerRole,
+        reason: &'static str,
+    ) -> RepositoryResult<()> {
+        let image_config = load_image_config(image_config_path, "overlaybd image config")?;
+        for layer in image_config.lowers {
+            if layer.file.is_empty() {
+                continue;
+            }
+            let layer_path = Path::new(&layer.file);
+            if let Some(upload) = crate::snapshot::early_upload::take_early_layer_upload(layer_path)
+            {
+                upload.cancel();
+                crate::snapshot::early_upload::record_disk_upload_path(
+                    role,
+                    "post_capture",
+                    reason,
+                );
+                info!(
+                    role = ?role,
+                    layer = %layer_path.display(),
+                    reason,
+                    "cancelling early disk layer upload; using the upload-after-capture path"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Stores every local lower of a disk image and references remote ones
     /// where they are.
     async fn store_disk_layers(
@@ -357,21 +392,140 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
         for (index, layer) in image_config.lowers.into_iter().enumerate() {
             if !layer.file.is_empty() {
                 let layer_path = Path::new(&layer.file);
-                let managed = if !layer.digest.is_empty() && layer.size > 0 {
-                    self.store_layer(
-                        layer_path,
-                        LayerDigestExpectation::Known(crate::digest::FileDigest {
-                            size: layer.size,
-                            sha256: layer.digest.clone(),
-                        }),
-                        role,
-                    )
-                    .await?
-                } else if allow_descriptorless
+                let known = (!layer.digest.is_empty() && layer.size > 0).then(|| {
+                    crate::digest::FileDigest {
+                        size: layer.size,
+                        sha256: layer.digest.clone(),
+                    }
+                });
+                let descriptorless_allowed = allow_descriptorless
                     || crate::image::local_layer::rootfs_layer_is_runtime_generated_delta(
                         layer_path,
-                    )
+                    );
+                let mut fallback_reason = "not_started";
+                if let Some(upload) =
+                    crate::snapshot::early_upload::take_early_layer_upload(layer_path)
                 {
+                    let dense_export_needed = known.is_none()
+                        && descriptorless_allowed
+                        && dense_export::should_dense_export_layer(layer_path);
+                    if !matches!(self.compression, OverlaybdCompactOutput::Raw) {
+                        upload.cancel();
+                        fallback_reason = "publish_compression";
+                        info!(
+                            layer = %layer_path.display(),
+                            role = ?role,
+                            "publish compression is enabled; discarding the early disk layer upload"
+                        );
+                    } else if matches!(
+                        self.image_storage,
+                        SnapshotImageStoragePolicy::SourceRegistry
+                    ) {
+                        upload.cancel();
+                        fallback_reason = "source_registry";
+                        info!(
+                            layer = %layer_path.display(),
+                            role = ?role,
+                            "source-registry publication discards the early disk layer upload"
+                        );
+                    } else if dense_export_needed {
+                        upload.cancel();
+                        fallback_reason = "dense_export";
+                        info!(
+                            layer = %layer_path.display(),
+                            role = ?role,
+                            "dense export replaces the early disk layer upload"
+                        );
+                    } else if known.is_none() && !descriptorless_allowed {
+                        upload.cancel();
+                        fallback_reason = "descriptor_required";
+                        info!(
+                            layer = %layer_path.display(),
+                            role = ?role,
+                            "local disk lower lacks a descriptor; discarding the early upload"
+                        );
+                    } else {
+                        let canonical = canonicalize(layer_path)?;
+                        let expectation = match &known {
+                            Some(descriptor) => {
+                                crate::repository::EarlyUploadExpectation::Known(descriptor.clone())
+                            }
+                            None if layer.digest.is_empty() && layer.size > 0 => {
+                                crate::repository::EarlyUploadExpectation::Size(layer.size)
+                            }
+                            None => crate::repository::EarlyUploadExpectation::Unknown,
+                        };
+                        match upload.complete(expectation).await {
+                            Ok(crate::repository::EarlyUploadOutcome::Stored(stored)) => {
+                                crate::repository::validate_layer_file_size(
+                                    &canonical,
+                                    stored.digest.size,
+                                )?;
+                                let uuid = overlaybd_layer_uuid(&canonical);
+                                let prepared = prepare_layer_upload_with(
+                                    &canonical,
+                                    self.compression,
+                                    LayerDigestExpectation::Known(stored.digest.clone()),
+                                    || self.repository.staging_file(),
+                                )
+                                .await?;
+                                if stored.reused {
+                                    self.layers_reused += 1;
+                                    self.reused_digests.push(stored.digest.sha256.clone());
+                                    debug!(
+                                        digest = %stored.digest.sha256,
+                                        role = ?role,
+                                        "reusing managed disk layer stored during capture"
+                                    );
+                                } else {
+                                    self.bytes_uploaded += stored.digest.size;
+                                    self.layers_uploaded += 1;
+                                }
+                                self.local_layers.push(prepared);
+                                crate::snapshot::early_upload::record_disk_upload_path(
+                                    role,
+                                    "during_capture",
+                                    "none",
+                                );
+                                info!(
+                                    layer = %layer_path.display(),
+                                    role = ?role,
+                                    digest = %stored.digest.sha256,
+                                    size_bytes = stored.digest.size,
+                                    reused = stored.reused,
+                                    "disk layer stored from an upload started during capture"
+                                );
+                                layers.push(OverlaybdLayerRef::Managed(ManagedLayer {
+                                    digest: stored.digest.sha256,
+                                    size: stored.digest.size,
+                                    uuid,
+                                }));
+                                continue;
+                            }
+                            Ok(crate::repository::EarlyUploadOutcome::Fallback { reason }) => {
+                                fallback_reason = reason;
+                                info!(
+                                    layer = %layer_path.display(),
+                                    role = ?role,
+                                    reason,
+                                    "early disk layer upload unusable; uploading after capture"
+                                );
+                            }
+                            Err(error) => {
+                                crate::snapshot::early_upload::record_disk_upload_path(
+                                    role,
+                                    "post_capture",
+                                    "validation_error",
+                                );
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                let managed = if let Some(descriptor) = known {
+                    self.store_layer(layer_path, LayerDigestExpectation::Known(descriptor), role)
+                        .await?
+                } else if descriptorless_allowed {
                     self.store_descriptorless_layer(layer_path, role).await?
                 } else {
                     return Err(RepositoryError::Unsupported {
@@ -381,6 +535,11 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
                         ),
                     });
                 };
+                crate::snapshot::early_upload::record_disk_upload_path(
+                    role,
+                    "post_capture",
+                    fallback_reason,
+                );
                 layers.push(OverlaybdLayerRef::Managed(managed));
                 continue;
             }

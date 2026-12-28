@@ -511,6 +511,21 @@ pub trait Repository: Send + Sync {
         Ok(None)
     }
 
+    /// Starts streaming a sealed layer file into the repository's provisional
+    /// key, computing its size and digest from the same bytes sent.
+    ///
+    /// The returned handle is claimed by the publication that validates the
+    /// upload against the layer's descriptor and promotes it. Backends that
+    /// cannot stream a sealed file early return `Ok(None)`; the publication
+    /// then uploads after capture.
+    async fn start_sealed_layer_upload(
+        &self,
+        _role: LayerRole,
+        _layer_path: &Path,
+    ) -> RepositoryResult<Option<InFlightLayerUpload>> {
+        Ok(None)
+    }
+
     /// Where readers on this node find a blob: in place on a shared filesystem,
     /// or by URL.
     fn locate_blob(&self, _key: &BlobKey) -> RepositoryResult<BlobLocation> {

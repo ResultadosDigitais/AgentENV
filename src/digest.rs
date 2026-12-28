@@ -329,6 +329,34 @@ impl Drop for PendingDigestGuard {
     }
 }
 
+/// Completes a [`PendingDigest`] whose descriptor is computed while a sealed
+/// layer is streamed for upload. Dropping the writer without completing fails
+/// the pending digest so a waiting publication never hangs.
+pub(crate) struct PendingDigestWriter {
+    pending: PendingDigest,
+}
+
+impl PendingDigestWriter {
+    pub(crate) fn complete(&self, descriptor: FileDigest) {
+        self.pending.complete_ok(descriptor);
+    }
+}
+
+impl Drop for PendingDigestWriter {
+    fn drop(&mut self) {
+        self.pending
+            .complete_err("streaming digest task ended without a descriptor".to_string());
+    }
+}
+
+pub(crate) fn streaming_pending_digest() -> (PendingDigest, PendingDigestWriter) {
+    let pending = PendingDigest::waiting(None, false);
+    let writer = PendingDigestWriter {
+        pending: pending.clone(),
+    };
+    (pending, writer)
+}
+
 #[cfg(test)]
 pub(crate) struct ManualPendingDigest {
     pending: PendingDigest,

@@ -235,6 +235,18 @@ impl Repository for OssRepository {
         Ok(Some(upload))
     }
 
+    async fn start_sealed_layer_upload(
+        &self,
+        role: LayerRole,
+        layer_path: &Path,
+    ) -> RepositoryResult<Option<crate::repository::InFlightLayerUpload>> {
+        let upload = self
+            .client
+            .start_sealed_layer_upload(layer_path, layer_upload_artifact(role))
+            .await?;
+        Ok(Some(upload))
+    }
+
     fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {
         Ok(BlobLocation::Remote(self.client.object_url(&key.path())))
     }

@@ -21,8 +21,8 @@ use tracing::{info, warn};
 use url::Url;
 
 use crate::digest::{
-    spawn_following_file_stream, FileDigest, FollowerSignal, PendingDigest, SequentialSha256,
-    DIGEST_BUFFER_SIZE,
+    spawn_following_file_stream, streaming_pending_digest, FileDigest, FollowerSignal,
+    PendingDigest, PendingDigestWriter, SequentialSha256, DIGEST_BUFFER_SIZE,
 };
 use crate::prometheus::MetricGuard;
 use crate::repository::staging_layer_key;
@@ -857,7 +857,58 @@ impl OssClient {
             reader_running: Arc::new(AtomicBool::new(false)),
             resolved: AtomicBool::new(false),
         });
-        upload.spawn();
+        upload.spawn(None);
+        Ok(InFlightLayerUpload::new(upload))
+    }
+
+    /// Starts streaming a sealed layer file into a provisional
+    /// `staging-layers/` key, computing the digest from the same bytes sent.
+    pub(crate) async fn start_sealed_layer_upload(
+        &self,
+        layer_path: &Path,
+        artifact: OssUploadArtifact,
+    ) -> RepositoryResult<InFlightLayerUpload> {
+        self.start_sealed_layer_upload_with(layer_path, artifact, CHUNK_SIZE, UPLOAD_CONCURRENCY)
+            .await
+    }
+
+    pub(crate) async fn start_sealed_layer_upload_with(
+        &self,
+        layer_path: &Path,
+        artifact: OssUploadArtifact,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<InFlightLayerUpload> {
+        let source_file = std::fs::File::open(layer_path).map_err(|error| {
+            RepositoryError::backend(
+                format!("open sealed layer '{}'", layer_path.display()),
+                error,
+            )
+        })?;
+        let token = uuid::Uuid::now_v7().to_string();
+        let staging_key = staging_layer_key(&token);
+        let staging_full_key = self.full_key(&staging_key);
+        let (digest, writer) = streaming_pending_digest();
+        let upload = Arc::new(OssEarlyUpload {
+            client: self.clone(),
+            staging_key,
+            staging_full_key,
+            layer_path: layer_path.to_path_buf(),
+            source_path: layer_path.to_path_buf(),
+            source_file: Arc::new(Mutex::new(source_file)),
+            digest,
+            signal: Arc::new(FollowerSignal::new()),
+            artifact,
+            part_size,
+            concurrency,
+            slots: Mutex::new(EarlyUploadSlots {
+                join: None,
+                abort: None,
+            }),
+            reader_running: Arc::new(AtomicBool::new(false)),
+            resolved: AtomicBool::new(false),
+        });
+        upload.spawn(Some(writer));
         Ok(InFlightLayerUpload::new(upload))
     }
 
@@ -1374,7 +1425,7 @@ struct OssEarlyUpload {
 }
 
 impl OssEarlyUpload {
-    fn spawn(self: &Arc<Self>) {
+    fn spawn(self: &Arc<Self>, sealed_writer: Option<PendingDigestWriter>) {
         let client = self.client.clone();
         let staging_key = self.staging_key.clone();
         let staging_full_key = self.staging_full_key.clone();
@@ -1385,18 +1436,35 @@ impl OssEarlyUpload {
         let part_size = self.part_size;
         let concurrency = self.concurrency;
         let join = tokio::spawn(async move {
-            run_growing_upload_task(
-                client,
-                staging_key,
-                staging_full_key,
-                source_path,
-                source_file,
-                signal,
-                reader_running,
-                part_size,
-                concurrency,
-            )
-            .await
+            match sealed_writer {
+                Some(writer) => {
+                    run_sealed_upload_task(
+                        client,
+                        staging_key,
+                        staging_full_key,
+                        source_path,
+                        source_file,
+                        writer,
+                        part_size,
+                        concurrency,
+                    )
+                    .await
+                }
+                None => {
+                    run_growing_upload_task(
+                        client,
+                        staging_key,
+                        staging_full_key,
+                        source_path,
+                        source_file,
+                        signal,
+                        reader_running,
+                        part_size,
+                        concurrency,
+                    )
+                    .await
+                }
+            }
         });
         let abort = join.abort_handle();
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1626,6 +1694,58 @@ impl EarlyUploadHandle for OssEarlyUpload {
     fn reader_running(&self) -> bool {
         self.reader_running.load(Ordering::SeqCst)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sealed_upload_task(
+    client: OssClient,
+    staging_key: String,
+    staging_full_key: String,
+    source_path: PathBuf,
+    source_file: Arc<Mutex<std::fs::File>>,
+    writer: PendingDigestWriter,
+    part_size: usize,
+    concurrency: usize,
+) -> Result<u64, EarlyUploadTaskError> {
+    let mut cleanup = StagingCleanup::new(client.clone(), staging_key.clone());
+    let result = async {
+        let current = client
+            .ensure_fresh_operator(&client.operator_config, &client.cached_operator)
+            .await
+            .map_err(|error| EarlyUploadTaskError::Client(error.to_string()))?;
+        let file = {
+            let mut file = source_file.lock().unwrap_or_else(PoisonError::into_inner);
+            file.seek(SeekFrom::Start(0))
+                .map_err(EarlyUploadTaskError::File)?;
+            file.try_clone().map_err(EarlyUploadTaskError::File)?
+        };
+        let file = tokio::fs::File::from_std(file);
+        crate::digest::record_hash_computation_for(&source_path);
+        let digest = upload_reader_with_digest_off_executor(
+            current.operator(),
+            &staging_full_key,
+            file,
+            part_size,
+            concurrency,
+        )
+        .await
+        .map_err(EarlyUploadTaskError::Upload)?;
+        let streamed = digest.size;
+        writer.complete(digest);
+        Ok(streamed)
+    }
+    .await;
+    if result.is_err() {
+        if let Err(error) = client.delete(&staging_key).await {
+            warn!(
+                key = %staging_key,
+                error = %error,
+                "failed to delete provisional layer upload after sealed upload error"
+            );
+        }
+    }
+    cleanup.disarm();
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

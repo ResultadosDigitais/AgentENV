@@ -684,7 +684,11 @@ async fn publish_compression_discards_an_early_upload_and_publishes_the_compress
         path: layer.clone(),
         cancelled: Arc::clone(&cancelled),
     }));
-    let guard = crate::snapshot::early_upload::EarlyUploadGuard::register(layer, upload);
+    let guard = crate::snapshot::early_upload::EarlyUploadGuard::register(
+        crate::repository::LayerRole::Memory,
+        layer,
+        upload,
+    );
 
     let mut store = compressing_store(&repository);
     let layers = store

@@ -34,9 +34,12 @@ use crate::overlaybd::{
     create_digesting_commit_args, DeferredCompactionDescriptor, DeferredCompactionGate,
     DeferredCompactionState, OverlaybdCompactOutput,
 };
+use crate::repository::LayerRole;
 use crate::sandbox::ublk::{UblkDevice, UblkDeviceManager};
 use crate::sandbox::SandboxCaptureError;
-use crate::snapshot::early_upload::{start_memory_layer_upload, EarlyUploadGuard};
+use crate::snapshot::early_upload::{
+    start_disk_layer_upload, start_memory_layer_upload, EarlyUploadGuard,
+};
 use crate::snapshot::SnapshotCaptureMode;
 
 /// Base budget of runtime-owned overlaybd snapshot lowers before compaction
@@ -1938,6 +1941,17 @@ pub(super) struct RestackSnapshotDevice<'a> {
     /// worker. Only the persistent pause path sets it; a capture into a
     /// throwaway directory keeps the inline rewrite.
     pub(super) defer_compaction: bool,
+    /// Whether this capture may start early uploads of its sealed disk layers.
+    pub(super) capture_mode: &'a SnapshotCaptureMode,
+    /// Role the sealed layers of this device upload under.
+    pub(super) layer_role: LayerRole,
+}
+
+/// A staged disk snapshot config and the early uploads started for its local
+/// layers while the capture was still running.
+pub(super) struct StagedOverlaybdSnapshot {
+    pub(super) image_config_path: PathBuf,
+    pub(super) early_uploads: Vec<EarlyUploadGuard>,
 }
 
 /// Stage a persisted snapshot config from the current live overlaybd runtime.
@@ -1946,9 +1960,15 @@ pub(super) struct RestackSnapshotDevice<'a> {
 /// becomes the newest lower. Read-only runtimes skip the restack phase and
 /// only stage the persisted snapshot image config. The sealed layer always
 /// stays raw; compression, when enabled, happens once at publish time.
+///
+/// For a publication capture, the sealed layer starts streaming to the
+/// repository as soon as the restack finishes, and the other local lowers of
+/// the staged config follow while the caller captures memory. A compaction
+/// that swaps the sealed layer cancels that upload and keeps the
+/// upload-after-capture path.
 pub(super) async fn restack_snapshot_overlaybd_device(
     request: RestackSnapshotDevice<'_>,
-) -> Result<PathBuf> {
+) -> Result<StagedOverlaybdSnapshot> {
     let RestackSnapshotDevice {
         ublk_device,
         read_only,
@@ -1960,6 +1980,8 @@ pub(super) async fn restack_snapshot_overlaybd_device(
         runtime_owned_roots,
         compaction_view_bytes,
         defer_compaction,
+        capture_mode,
+        layer_role,
     } = request;
     tokio::fs::create_dir_all(output_dir)
         .await
@@ -2004,6 +2026,19 @@ pub(super) async fn restack_snapshot_overlaybd_device(
     )
     .await?;
 
+    let sealed_layer_path = live_snapshot.snapshot_layer_path().map(Path::to_path_buf);
+    let publication_capture = matches!(capture_mode, SnapshotCaptureMode::ForPublication { .. });
+    let mut early_uploads = Vec::new();
+    if publication_capture {
+        if let Some(sealed_path) = sealed_layer_path.as_deref() {
+            if let Some(guard) =
+                start_disk_layer_upload(layer_role, capture_mode, sealed_path).await
+            {
+                early_uploads.push(guard);
+            }
+        }
+    }
+
     let staged_snapshot = stage_overlaybd_snapshot_from_live_runtime(
         live_runtime_image_config_path,
         output_dir,
@@ -2017,7 +2052,93 @@ pub(super) async fn restack_snapshot_overlaybd_device(
     )
     .await;
 
-    live_snapshot.finish_staging(staged_snapshot)
+    let image_config_path = live_snapshot.finish_staging(staged_snapshot)?;
+    if publication_capture {
+        start_staged_disk_layer_uploads(
+            &image_config_path,
+            sealed_layer_path.as_deref(),
+            layer_role,
+            capture_mode,
+            &mut early_uploads,
+        )
+        .await?;
+    }
+
+    Ok(StagedOverlaybdSnapshot {
+        image_config_path,
+        early_uploads,
+    })
+}
+
+/// Starts early uploads for the local layers of a staged disk snapshot config.
+///
+/// `sealed_layer_path` is the layer this pause sealed. When the staged config
+/// no longer names it, compaction replaced it and the publication must take the
+/// regular upload-after-capture path: the list is cleared, dropping the guard
+/// and cancelling the provisional upload. Otherwise only local lowers without
+/// a known digest start their own uploads (the sealed layer's upload was
+/// already started as soon as it was sealed). A local lower with a known
+/// digest follows the regular publication path, which checks `layer_is_present`
+/// before uploading and reuses the stored layer.
+pub(super) async fn start_staged_disk_layer_uploads(
+    image_config_path: &Path,
+    sealed_layer_path: Option<&Path>,
+    layer_role: LayerRole,
+    capture_mode: &SnapshotCaptureMode,
+    early_uploads: &mut Vec<EarlyUploadGuard>,
+) -> Result<()> {
+    let image_config =
+        overlaybd::config::load_image_config(image_config_path).with_context(|| {
+            format!(
+                "load staged overlaybd snapshot config '{}'",
+                image_config_path.display()
+            )
+        })?;
+    let sealed_layer_preserved = sealed_layer_path.is_none_or(|sealed| {
+        image_config
+            .lowers
+            .iter()
+            .any(|lower| !lower.file.is_empty() && same_layer_path(Path::new(&lower.file), sealed))
+    });
+    if !sealed_layer_preserved {
+        if let Some(sealed) = sealed_layer_path {
+            debug!(
+                layer = %sealed.display(),
+                "chain compaction replaced the sealed disk layer; cancelling its early upload"
+            );
+        }
+        early_uploads.clear();
+        return Ok(());
+    }
+    for lower in &image_config.lowers {
+        if lower.file.is_empty() {
+            continue;
+        }
+        let layer_path = Path::new(&lower.file);
+        if sealed_layer_path.is_some_and(|sealed| same_layer_path(layer_path, sealed)) {
+            continue;
+        }
+        // A lower with a known descriptor is already stored in most pauses;
+        // the regular publication probes the repository and reuses it, so an
+        // early upload here would re-send the whole layer.
+        if !lower.digest.is_empty() && lower.size > 0 {
+            continue;
+        }
+        if let Some(guard) = start_disk_layer_upload(layer_role, capture_mode, layer_path).await {
+            early_uploads.push(guard);
+        }
+    }
+    Ok(())
+}
+
+fn same_layer_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// Stages the rootfs (`snapshot.commit`) from the live runtime.
@@ -2025,10 +2146,9 @@ pub(super) async fn restack_snapshot_overlaybd_device(
 /// Unlike the memory layer, the rootfs file is the live upper the ublk daemon
 /// seals and renames (`ImageFile::create_snapshot_and_restack`), written over
 /// the VM lifetime in log-structured or sparse layout rather than by a single
-/// in-order capture writer; when the chain is compacted, `merge_files_ro`
-/// emits chunks concurrently out of file-offset order. There is no confirmed
-/// sequential prefix to follow, so the disk layer keeps the upload-after-capture
-/// path.
+/// in-order capture writer. Once sealed, the file is complete and starts
+/// streaming to the repository while the caller captures memory; compaction
+/// that replaces the layer cancels that upload.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn restack_snapshot_overlaybd_rootfs(
     ublk_device: &UblkDevice,
@@ -2039,7 +2159,8 @@ pub(super) async fn restack_snapshot_overlaybd_rootfs(
     runtime_owned_roots: &[PathBuf],
     compaction_view_bytes: u64,
     defer_compaction: bool,
-) -> Result<PathBuf> {
+    capture_mode: &SnapshotCaptureMode,
+) -> Result<StagedOverlaybdSnapshot> {
     restack_snapshot_overlaybd_device(RestackSnapshotDevice {
         ublk_device,
         read_only,
@@ -2051,6 +2172,8 @@ pub(super) async fn restack_snapshot_overlaybd_rootfs(
         runtime_owned_roots,
         compaction_view_bytes,
         defer_compaction,
+        capture_mode,
+        layer_role: LayerRole::Rootfs,
     })
     .await
 }
@@ -4900,5 +5023,229 @@ mod tests {
             payload,
             "the eviction hint must never change what a read returns"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_that_replaces_the_sealed_layer_cancels_its_early_upload() {
+        use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
+        use crate::repository::backends::oss::fake_gcs::FakeGcs;
+        use crate::repository::backends::oss::{OssClient, OssRepository};
+        use object_store_operator::GcsAuth;
+
+        let fake = FakeGcs::start().await;
+        let client = OssClient::new_gcs(
+            "snapshots".to_string(),
+            fake.endpoint.clone(),
+            "p".to_string(),
+            GcsAuth::Anonymous,
+        );
+        let repository = Arc::new(OssRepository::new(
+            Arc::new(client),
+            SnapshotImageStoragePolicy::ObjectStorage,
+            &SnapshotPublishCompressionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        ));
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sealed = temp.path().join("snapshot.commit");
+        tokio::fs::write(&sealed, vec![0x11u8; 256 * 1024])
+            .await
+            .expect("write sealed layer");
+        let compacted = temp.path().join("managed-base.commit");
+        tokio::fs::write(&compacted, vec![0x22u8; 256 * 1024])
+            .await
+            .expect("write compacted layer");
+        let config_path = temp.path().join("image.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "lowers": [{ "file": compacted.display().to_string() }]
+            }))
+            .expect("serialize staged config"),
+        )
+        .expect("write staged config");
+
+        let capture_mode = SnapshotCaptureMode::ForPublication { repository };
+        let guard = start_disk_layer_upload(LayerRole::Rootfs, &capture_mode, &sealed)
+            .await
+            .expect("early disk upload starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !fake
+            .object_names()
+            .iter()
+            .any(|name| name.contains("staging-layers/"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "disk early upload must reach staging before cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let mut early_uploads = vec![guard];
+        start_staged_disk_layer_uploads(
+            &config_path,
+            Some(&sealed),
+            LayerRole::Rootfs,
+            &capture_mode,
+            &mut early_uploads,
+        )
+        .await
+        .expect("start staged disk uploads");
+        assert!(
+            early_uploads.is_empty(),
+            "a compaction that swaps the sealed layer cancels its early upload"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fake
+            .object_names()
+            .iter()
+            .any(|name| name.contains("staging-layers/") || name.contains("managed-layers/"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the provisional upload and its staging object must be removed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inherited_layer_with_known_digest_is_not_early_uploaded_and_is_reused() {
+        use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
+        use crate::repository::backends::oss::fake_gcs::FakeGcs;
+        use crate::repository::backends::oss::{OssClient, OssRepository};
+        use crate::repository::{LayerDigestExpectation, LayerRole, Repository};
+        use crate::snapshot::mock::write_mock_built_artifacts;
+        use crate::snapshot::store::store_snapshot;
+        use crate::snapshot::{SnapshotId, SnapshotPublishMetadata};
+        use object_store_operator::GcsAuth;
+
+        let fake = FakeGcs::start().await;
+        let client = OssClient::new_gcs(
+            "snapshots".to_string(),
+            fake.endpoint.clone(),
+            "p".to_string(),
+            GcsAuth::Anonymous,
+        );
+        let repository: Arc<dyn Repository> = Arc::new(OssRepository::new(
+            Arc::new(client),
+            SnapshotImageStoragePolicy::ObjectStorage,
+            &SnapshotPublishCompressionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        ));
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local_dir = temp.path().join("local");
+        let (_, _, manifest) =
+            write_mock_built_artifacts(&local_dir).expect("mock built artifacts");
+
+        let inherited = temp.path().join("inherited.commit");
+        tokio::fs::write(&inherited, vec![0x33u8; 128 * 1024])
+            .await
+            .expect("write inherited layer");
+        let inherited_descriptor =
+            FileDigest::describe_blocking(&inherited).expect("describe inherited layer");
+        let stored = repository
+            .put_layer_file(
+                LayerRole::Rootfs,
+                &inherited,
+                LayerDigestExpectation::Known(inherited_descriptor.clone()),
+            )
+            .await
+            .expect("store inherited layer");
+        assert_eq!(
+            stored.digest, inherited_descriptor,
+            "the inherited layer must already be stored in the repository"
+        );
+
+        let sealed =
+            seal_raw_test_layer(temp.path(), "snapshot", 8192, &[(0, 0x44), (4096, 0x44)]).await;
+        let sealed_descriptor =
+            FileDigest::describe_blocking(&sealed).expect("describe sealed layer");
+        let config_path = manifest.rootfs.image_config_path.clone();
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "lowers": [
+                    {
+                        "file": inherited.display().to_string(),
+                        "digest": inherited_descriptor.sha256,
+                        "size": inherited_descriptor.size,
+                    },
+                    { "file": sealed.display().to_string() },
+                ]
+            }))
+            .expect("serialize rootfs config"),
+        )
+        .expect("write rootfs config");
+
+        let capture_mode = SnapshotCaptureMode::ForPublication {
+            repository: Arc::clone(&repository),
+        };
+        let guard = start_disk_layer_upload(LayerRole::Rootfs, &capture_mode, &sealed)
+            .await
+            .expect("sealed layer early upload starts");
+        let mut early_uploads = vec![guard];
+        start_staged_disk_layer_uploads(
+            &config_path,
+            Some(&sealed),
+            LayerRole::Rootfs,
+            &capture_mode,
+            &mut early_uploads,
+        )
+        .await
+        .expect("start staged disk uploads");
+        // Negative control: the previous behavior also started an upload for
+        // the inherited layer, so both assertions below fail (two guards and
+        // the inherited path present in the registry).
+        assert_eq!(
+            early_uploads.len(),
+            1,
+            "only the layer sealed in this capture starts an early upload"
+        );
+        assert!(
+            !crate::snapshot::early_upload::has_early_layer_upload(&inherited),
+            "the inherited layer with a known digest must not start an early upload"
+        );
+
+        let built = store_snapshot(
+            repository.as_ref(),
+            &SnapshotPublishMetadata {
+                id: SnapshotId::generate(),
+                ..SnapshotPublishMetadata::mock()
+            },
+            &manifest,
+        )
+        .await
+        .expect("store snapshot");
+        assert_eq!(
+            built.layers_reused, 1,
+            "the inherited layer must be counted as reused"
+        );
+        assert_eq!(
+            built.reused_digests,
+            vec![inherited_descriptor.sha256.clone()]
+        );
+        let managed: Vec<&str> = built
+            .rootfs_layers
+            .iter()
+            .map(|layer| match layer {
+                crate::snapshot::OverlaybdLayerRef::Managed(managed) => managed.digest.as_str(),
+                crate::snapshot::OverlaybdLayerRef::External(_) => {
+                    panic!("expected managed rootfs layers")
+                }
+            })
+            .collect();
+        assert_eq!(
+            managed,
+            vec![
+                inherited_descriptor.sha256.as_str(),
+                sealed_descriptor.sha256.as_str(),
+            ]
+        );
+        drop(early_uploads);
     }
 }
