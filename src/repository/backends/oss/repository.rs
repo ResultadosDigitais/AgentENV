@@ -17,7 +17,7 @@ use crate::repository::interfaces::{LayerRole, PublishPolicy, Repository};
 use crate::repository::{
     BlobBody, BlobKey, BlobLocation, DocumentCollection, DocumentKey, DocumentUpdate,
     MaintenanceLock, ManagedLayerObject, RepositoryError, RepositoryResult, SnapshotFile,
-    MAINTENANCE_LOCK_STALE_AFTER,
+    StagingLayerObject, StoredLayerFile, MAINTENANCE_LOCK_STALE_AFTER,
 };
 use crate::types::SnapshotId;
 
@@ -82,15 +82,44 @@ impl OssRepository {
             },
         }
     }
+
+    /// Test entry point: same growing-file upload as the repository trait
+    /// method, with small multipart parts so a request reaches the store before
+    /// the capture finishes.
+    #[cfg(test)]
+    pub(crate) async fn start_growing_layer_upload_with_parts(
+        &self,
+        role: LayerRole,
+        layer_path: &Path,
+        source: crate::repository::GrowingLayerFile,
+        digest: crate::digest::PendingDigest,
+        part_size: usize,
+        concurrency: usize,
+    ) -> RepositoryResult<crate::repository::InFlightLayerUpload> {
+        self.client
+            .start_growing_layer_upload_with(
+                layer_path,
+                source,
+                digest,
+                layer_upload_artifact(role),
+                part_size,
+                concurrency,
+            )
+            .await
+    }
+}
+
+fn layer_upload_artifact(role: LayerRole) -> OssUploadArtifact {
+    match role {
+        LayerRole::Rootfs => OssUploadArtifact::RootfsLayer,
+        LayerRole::AttachedDrive => OssUploadArtifact::AttachedDriveLayer,
+        LayerRole::Memory => OssUploadArtifact::MemoryLayer,
+    }
 }
 
 fn upload_artifact(key: &BlobKey) -> OssUploadArtifact {
     match key {
-        BlobKey::Layer { role, .. } => match role {
-            LayerRole::Rootfs => OssUploadArtifact::RootfsLayer,
-            LayerRole::AttachedDrive => OssUploadArtifact::AttachedDriveLayer,
-            LayerRole::Memory => OssUploadArtifact::MemoryLayer,
-        },
+        BlobKey::Layer { role, .. } => layer_upload_artifact(*role),
         BlobKey::Snapshot(_, SnapshotFile::VmState) => OssUploadArtifact::VmState,
         BlobKey::Snapshot(_, SnapshotFile::FirecrackerManifest) => {
             OssUploadArtifact::FirecrackerManifest
@@ -177,6 +206,45 @@ impl Repository for OssRepository {
             BlobBody::Bytes(bytes) => self.client.put_bytes(&object_key, bytes, artifact).await,
         }
         .map_err(|error| RepositoryError::backend(format!("upload '{object_key}'"), error))
+    }
+
+    async fn put_layer_file(
+        &self,
+        role: LayerRole,
+        source: &Path,
+        expected: crate::repository::LayerDigestExpectation,
+    ) -> RepositoryResult<StoredLayerFile> {
+        let (digest, reused) = self
+            .client
+            .put_layer_file(source, layer_upload_artifact(role), expected)
+            .await?;
+        Ok(StoredLayerFile { digest, reused })
+    }
+
+    async fn start_growing_layer_upload(
+        &self,
+        role: LayerRole,
+        layer_path: &Path,
+        source: crate::repository::GrowingLayerFile,
+        digest: crate::digest::PendingDigest,
+    ) -> RepositoryResult<Option<crate::repository::InFlightLayerUpload>> {
+        let upload = self
+            .client
+            .start_growing_layer_upload(layer_path, source, digest, layer_upload_artifact(role))
+            .await?;
+        Ok(Some(upload))
+    }
+
+    async fn start_sealed_layer_upload(
+        &self,
+        role: LayerRole,
+        layer_path: &Path,
+    ) -> RepositoryResult<Option<crate::repository::InFlightLayerUpload>> {
+        let upload = self
+            .client
+            .start_sealed_layer_upload(layer_path, layer_upload_artifact(role))
+            .await?;
+        Ok(Some(upload))
     }
 
     fn locate_blob(&self, key: &BlobKey) -> RepositoryResult<BlobLocation> {
@@ -281,6 +349,36 @@ impl Repository for OssRepository {
     }
 
     async fn delete_managed_layer(&self, key: &str) -> RepositoryResult<()> {
+        self.client
+            .delete(key)
+            .await
+            .map_err(|error| RepositoryError::backend(format!("delete '{key}'"), error))
+    }
+
+    async fn list_staging_layers(&self) -> RepositoryResult<Vec<StagingLayerObject>> {
+        let entries = self
+            .client
+            .list_entries_recursive(BlobKey::STAGING_LAYERS_PREFIX)
+            .await
+            .map_err(|error| {
+                RepositoryError::backend(
+                    format!("list '{}'", BlobKey::STAGING_LAYERS_PREFIX),
+                    error,
+                )
+            })?;
+        let mut objects: Vec<StagingLayerObject> = entries
+            .into_iter()
+            .map(|entry| StagingLayerObject {
+                key: entry.key,
+                bytes: entry.bytes,
+                last_modified: entry.last_modified,
+            })
+            .collect();
+        objects.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(objects)
+    }
+
+    async fn delete_staging_layer(&self, key: &str) -> RepositoryResult<()> {
         self.client
             .delete(key)
             .await

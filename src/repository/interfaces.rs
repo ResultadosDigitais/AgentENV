@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -7,6 +8,7 @@ use tempfile::NamedTempFile;
 use super::errors::{RepositoryError, RepositoryResult};
 use super::{BlobKey, DocumentCollection, DocumentKey};
 use crate::cfg::{SnapshotImageStoragePolicy, SnapshotPublishCompressionConfig};
+use crate::digest::{FileDigest, FollowerSignal, PendingDigest};
 use crate::types::SnapshotId;
 
 /// How snapshots and volumes are published into one repository.
@@ -87,6 +89,172 @@ pub struct ManagedLayerObject {
     pub last_modified: Option<SystemTime>,
 }
 
+/// What the caller already knows about a layer file's digest before upload.
+///
+/// `Known` and `Pending` carry a descriptor produced by the capture side; the
+/// upload trusts it and does not hash the bytes again. `Unknown` makes the
+/// upload compute the digest while the bytes are sent, off the async executor.
+#[derive(Clone, Debug)]
+pub enum LayerDigestExpectation {
+    /// No descriptor known yet.
+    Unknown,
+    /// The exact capture-side descriptor of the bytes to upload.
+    Known(FileDigest),
+    /// A capture digest still being computed on a blocking thread. `size` is
+    /// the cheap file-size check known before the digest; `expected` is an
+    /// optional descriptor to validate the resolved digest against.
+    Pending {
+        digest: PendingDigest,
+        size: Option<u64>,
+        expected: Option<FileDigest>,
+    },
+}
+
+impl LayerDigestExpectation {
+    /// The descriptor when it was already known before upload.
+    pub fn known_descriptor(&self) -> Option<&FileDigest> {
+        match self {
+            Self::Known(descriptor) => Some(descriptor),
+            Self::Unknown | Self::Pending { .. } => None,
+        }
+    }
+
+    /// The file size expected before any byte is read, when known.
+    pub fn expected_size(&self) -> Option<u64> {
+        match self {
+            Self::Known(descriptor) => Some(descriptor.size),
+            Self::Pending { size, .. } => *size,
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// The result of storing one local layer file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredLayerFile {
+    /// Digest and size of the bytes stored under the managed-layer key.
+    pub digest: FileDigest,
+    /// `true` when a layer with that digest was already stored, so nothing was
+    /// promoted into a managed layer.
+    pub reused: bool,
+}
+
+/// A capture output file that a writer is still producing in increasing
+/// file-offset order. The open descriptor was taken before the capture began
+/// writing and follows the same inode through its final rename.
+pub struct GrowingLayerFile {
+    source_path: PathBuf,
+    file: std::fs::File,
+    signal: Arc<FollowerSignal>,
+}
+
+impl GrowingLayerFile {
+    pub(crate) fn open(source_path: &Path, signal: Arc<FollowerSignal>) -> std::io::Result<Self> {
+        let file = std::fs::File::open(source_path)?;
+        Ok(Self {
+            source_path: source_path.to_path_buf(),
+            file,
+            signal,
+        })
+    }
+
+    pub(crate) fn into_parts(self) -> (PathBuf, std::fs::File, Arc<FollowerSignal>) {
+        (self.source_path, self.file, self.signal)
+    }
+}
+
+/// What a publication knows about a layer when it claims an in-flight early
+/// upload.
+#[derive(Clone, Debug)]
+pub enum EarlyUploadExpectation {
+    /// The full capture descriptor already known before publication.
+    Known(FileDigest),
+    /// Only the expected byte size is known; the capture digest is the rest.
+    Size(u64),
+    /// Nothing yet; the capture digest is the authority.
+    Unknown,
+}
+
+/// How a claimed early upload ended.
+#[derive(Clone, Debug)]
+pub enum EarlyUploadOutcome {
+    /// The layer was validated and promoted (or found already stored).
+    Stored(StoredLayerFile),
+    /// The early upload could not be used; the caller must fall back to the
+    /// regular upload-after-capture path. The provisional object is already
+    /// removed.
+    Fallback { reason: &'static str },
+}
+
+#[async_trait]
+pub(crate) trait EarlyUploadHandle: Send + Sync + 'static {
+    fn layer_path(&self) -> &Path;
+
+    async fn complete(
+        &self,
+        expectation: EarlyUploadExpectation,
+    ) -> RepositoryResult<EarlyUploadOutcome>;
+
+    fn cancel(&self);
+
+    #[cfg(test)]
+    fn reader_running(&self) -> bool {
+        false
+    }
+}
+
+/// Opaque handle to a layer upload that began while the capture writer was
+/// still producing the file. Dropping the last handle before completion
+/// cancels the upload and removes its provisional object.
+#[derive(Clone)]
+pub struct InFlightLayerUpload {
+    handle: Arc<dyn EarlyUploadHandle>,
+}
+
+impl InFlightLayerUpload {
+    pub(crate) fn new(handle: Arc<dyn EarlyUploadHandle>) -> Self {
+        Self { handle }
+    }
+
+    /// The final local path of the layer this upload follows.
+    pub fn layer_path(&self) -> &Path {
+        self.handle.layer_path()
+    }
+
+    /// Waits for the upload to finish, validates it against `expectation` and
+    /// the capture digest, then promotes or discards the provisional object.
+    pub async fn complete(
+        &self,
+        expectation: EarlyUploadExpectation,
+    ) -> RepositoryResult<EarlyUploadOutcome> {
+        self.handle.complete(expectation).await
+    }
+
+    /// Stops the upload and removes the provisional object.
+    pub fn cancel(&self) {
+        self.handle.cancel();
+    }
+
+    /// Whether the blocking growing-file reader thread is still alive (tests
+    /// observe shutdown).
+    #[cfg(test)]
+    pub(crate) fn reader_running(&self) -> bool {
+        self.handle.reader_running()
+    }
+}
+
+/// One object found under `staging-layers/`, a provisional upload that has not
+/// been promoted (or whose process died before cleaning it up).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingLayerObject {
+    /// The repository-relative key the backend stores the object under.
+    pub key: String,
+    /// The object's size in bytes.
+    pub bytes: u64,
+    /// When the object was last written, when the backend reports it.
+    pub last_modified: Option<SystemTime>,
+}
+
 /// How long a maintenance lock object may sit unreleased before a later pass
 /// takes it over. A pass that dies without releasing (a crash, a node lost
 /// mid-sweep) leaves its lock object behind on backends that cannot drop a lock
@@ -143,6 +311,59 @@ fn unsupported<T>(feature: &str) -> RepositoryResult<T> {
     })
 }
 
+/// Rejects a source file whose length disagrees with the descriptor before any
+/// byte is read.
+pub(crate) fn validate_layer_file_size(source: &Path, expected_size: u64) -> RepositoryResult<()> {
+    let actual_size = std::fs::metadata(source)
+        .map_err(|error| {
+            RepositoryError::backend(
+                format!("read managed layer metadata '{}'", source.display()),
+                error,
+            )
+        })?
+        .len();
+    if actual_size != expected_size {
+        return Err(RepositoryError::Backend {
+            message: format!(
+                "managed layer descriptor size mismatch for '{}': descriptor says {}, file has {}",
+                source.display(),
+                expected_size,
+                actual_size
+            ),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Rejects a stored digest that disagrees with the capture-side descriptor.
+pub(crate) fn validate_expected_layer_descriptor(
+    source: &Path,
+    actual: &FileDigest,
+    expected_digest: &str,
+    expected_size: u64,
+) -> RepositoryResult<()> {
+    if actual.size != expected_size {
+        return Err(RepositoryError::Backend {
+            message: format!(
+                "managed layer descriptor size mismatch for '{}': descriptor says {}, file has {}",
+                source.display(),
+                expected_size,
+                actual.size
+            ),
+            source: None,
+        });
+    }
+    if actual.sha256 != expected_digest {
+        return Err(RepositoryError::IntegrityMismatch {
+            artifact: format!("'{}'", source.display()),
+            expected: format!("{expected_digest} ({expected_size} bytes)"),
+            actual: format!("{} ({} bytes)", actual.sha256, actual.size),
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
 /// Durable storage shared by every node: small shared documents, snapshot
 /// files and layers, and volume backing layers.
@@ -174,6 +395,135 @@ pub trait Repository: Send + Sync {
     /// digest names its contents; a snapshot file is replaced.
     async fn put_blob(&self, _key: &BlobKey, _body: BlobBody<'_>) -> RepositoryResult<()> {
         unsupported("blob storage")
+    }
+
+    /// Stores one local layer file under its managed-layer key.
+    ///
+    /// `expected` says whether the capture already produced the descriptor.
+    /// A layer whose digest already exists is reused without writing it again.
+    /// The default checks the file size for known/pending descriptors, hashes
+    /// an unknown file on a blocking thread with [`FileDigest::describe_blocking`],
+    /// and stores the file with [`Self::put_blob`]; backends whose store can
+    /// stream to object storage override it.
+    async fn put_layer_file(
+        &self,
+        role: LayerRole,
+        source: &Path,
+        expected: LayerDigestExpectation,
+    ) -> RepositoryResult<StoredLayerFile> {
+        let digest = match expected {
+            LayerDigestExpectation::Unknown => {
+                let source_for_hash = source.to_path_buf();
+                tokio::task::spawn_blocking(move || FileDigest::describe_blocking(&source_for_hash))
+                    .await
+                    .map_err(|error| {
+                        RepositoryError::backend("join managed layer digest task", error)
+                    })?
+                    .map_err(|error| {
+                        RepositoryError::backend(
+                            format!("describe managed layer '{}'", source.display()),
+                            error,
+                        )
+                    })?
+            }
+            LayerDigestExpectation::Known(descriptor) => {
+                validate_layer_file_size(source, descriptor.size)?;
+                // Non-streaming backends keep the capture descriptor as the
+                // integrity proof: verify the file bytes against it before
+                // storing, with the hashing off the async executor.
+                let source_for_hash = source.to_path_buf();
+                let actual = tokio::task::spawn_blocking(move || {
+                    FileDigest::describe_blocking(&source_for_hash)
+                })
+                .await
+                .map_err(|error| RepositoryError::backend("join managed layer digest task", error))?
+                .map_err(|error| {
+                    RepositoryError::backend(
+                        format!("describe managed layer '{}'", source.display()),
+                        error,
+                    )
+                })?;
+                validate_expected_layer_descriptor(
+                    source,
+                    &actual,
+                    &descriptor.sha256,
+                    descriptor.size,
+                )?;
+                actual
+            }
+            LayerDigestExpectation::Pending {
+                digest,
+                size,
+                expected,
+            } => {
+                if let Some(expected_size) = size {
+                    validate_layer_file_size(source, expected_size)?;
+                }
+                let descriptor = digest.resolve().await.map_err(|error| {
+                    RepositoryError::backend(
+                        format!(
+                            "await capture digest for managed layer '{}'",
+                            source.display()
+                        ),
+                        error,
+                    )
+                })?;
+                if let Some(expected) = expected {
+                    validate_expected_layer_descriptor(
+                        source,
+                        &descriptor,
+                        &expected.sha256,
+                        expected.size,
+                    )?;
+                }
+                descriptor
+            }
+        };
+        let key = BlobKey::Layer {
+            digest: digest.sha256.clone(),
+            role,
+        };
+        let reused = match self.has_blob(&key).await {
+            Ok(present) => present,
+            Err(RepositoryError::Unsupported { .. }) => false,
+            Err(error) => return Err(error),
+        };
+        if !reused {
+            self.put_blob(&key, BlobBody::File(source)).await?;
+        }
+        Ok(StoredLayerFile { digest, reused })
+    }
+
+    /// Starts streaming a layer whose file a capture writer is still producing
+    /// in increasing file-offset order, into the repository's provisional key.
+    ///
+    /// The returned handle is claimed by the publication that validates the
+    /// upload against the capture descriptor and promotes it. Backends that
+    /// cannot follow a growing file return `Ok(None)`; the publication then
+    /// uploads after capture.
+    async fn start_growing_layer_upload(
+        &self,
+        _role: LayerRole,
+        _layer_path: &Path,
+        _source: GrowingLayerFile,
+        _digest: PendingDigest,
+    ) -> RepositoryResult<Option<InFlightLayerUpload>> {
+        Ok(None)
+    }
+
+    /// Starts streaming a sealed layer file into the repository's provisional
+    /// key, computing its size and digest from the same bytes sent.
+    ///
+    /// The returned handle is claimed by the publication that validates the
+    /// upload against the layer's descriptor and promotes it. Backends that
+    /// cannot stream a sealed file early return `Ok(None)`; the publication
+    /// then uploads after capture.
+    async fn start_sealed_layer_upload(
+        &self,
+        _role: LayerRole,
+        _layer_path: &Path,
+    ) -> RepositoryResult<Option<InFlightLayerUpload>> {
+        Ok(None)
     }
 
     /// Where readers on this node find a blob: in place on a shared filesystem,
@@ -265,6 +615,17 @@ pub trait Repository: Send + Sync {
     /// a retried pass converges.
     async fn delete_managed_layer(&self, _key: &str) -> RepositoryResult<()> {
         unsupported("managed layer collection")
+    }
+
+    /// Lists every provisional upload object under `staging-layers/`.
+    async fn list_staging_layers(&self) -> RepositoryResult<Vec<StagingLayerObject>> {
+        unsupported("staging layer enumeration")
+    }
+
+    /// Removes one provisional upload object named by its key. A missing
+    /// object is considered success, so a retried sweep converges.
+    async fn delete_staging_layer(&self, _key: &str) -> RepositoryResult<()> {
+        unsupported("staging layer collection")
     }
 
     /// Stores one object under `managed-layers/` under a name that need not be a
